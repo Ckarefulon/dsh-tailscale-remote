@@ -12,8 +12,17 @@
  * 2. `connection.trustedHosts` 是服务上一个**公开的可变数组**，fence 每次请求都读它，
  *    所以运行时 push 立刻生效，不需要改 profile 的 cordis.yml。
  *
- * 3. 手机上要"打开网页就能连"，靠的是 `connection.authenticatedUrl(url)` 生成的一次性
- *    令牌链接：带 `?token=` 打开会种下 30 天的 HttpOnly cookie，之后书签直接访问即可。
+ * 3. 手机上要"打开网页就能连"，靠的是本插件自己签发的会话 cookie：`/remote/<密钥>`
+ *    打开时直接 302 + `Set-Cookie`，之后书签直接访问即可。**不借 DSH 的签名密钥** ——
+ *    DSH 0.3.0 把浏览器令牌认证拆成了独立插件（`dsh-host-authentication-token`），
+ *    `connection.browserAuth` / `authenticatedUrl` / `authorizeIndex` 全部移除，
+ *    借它签名只会静默拿到 undefined。本插件改为自己注册
+ *    `connection.authentication.register()` 的 provider 来认自己发的 cookie。
+ *
+ * 3b. 登录入口挂在 `webserver/request` waterfall 上，**不是** `webServer.register`：
+ *    0.3.0 起注册路由的 `auth` 默认是 `required`（未登录一律 401，走不到铸 cookie 那步），
+ *    而 `auth: 'anonymous'` 又会让 `connection` 的源检查把手机从别的 App 点进来的
+ *    `Sec-Fetch-Site: cross-site` 拦成 403。waterfall 跑在路由匹配与准入之前。
  *
  * 4. 退出清理挂在 `ctx.effect(() => () => ...)` 上：这是唯一可靠的关停挂点（没有
  *    `app-boot/shutdown` 事件，Host 侧也没有 Electron 的 `before-quit`）。清理必须
@@ -1131,22 +1140,21 @@ function createLiteController(scope, config, runtime) {
 }
 
 /**
- * DSH 浏览器会话 cookie 的签名密钥在 credentials 里的记录键。
+ * 本插件会话签名密钥在 credentials 里的记录键。
  *
- * 值是 `credentialKey('client-connection', 'browser-session')` —— 那个 helper 只是
- * `brandString(`${scope}/${id}`)`（`@deepseek-ai/dsh-credentials` 的 types），所以
- * 运行时就是这条普通字符串。**必须逐字一致**：写错键会静默写到另一条记录上，
- * 于是重启后旧密钥照旧生效、旧 cookie 继续能用 —— 换了个寂寞而且毫无提示。
+ * **必须与旧键分开**：`client-connection/browser-session` 属于 DSH 自己的 Token 插件，
+ * 复用那条记录会让本插件和 DSH 抢同一把密钥 —— 一边换密钥另一边立刻全掉线。0.3.0 起
+ * DSH 还会拿它验 `dsh-auth-*` cookie，互相污染。
  */
-const AUTH_RECORD_KEY = 'client-connection/browser-session'
-/** 会话密钥长度（字节），与 client-connection 的 `SECRET_BYTES` 一致，否则它拒绝加载。 */
+const AUTH_RECORD_KEY = 'dsh-tailscale-remote/browser-session'
+/** 会话密钥长度（字节）。32 字节 = HMAC-SHA256 的整块，和 DSH 的 SECRET_BYTES 同口径。 */
 const SESSION_SECRET_BYTES = 32
-/** 记录格式版本，与 `STORED_SECRET_VERSION` 一致。 */
+/** 记录格式版本。 */
 const STORED_SECRET_VERSION = 1
 
 /** 从请求头取规范化的 authority（cookie 名与签名受众都用它）。 */
 function hostAuthority(headers) {
-  const host = headers?.get?.('host')
+  const host = headerValue(headers, 'host')
   if (typeof host !== 'string' || host === '') return undefined
   try {
     return new URL(`http://${host}`).host
@@ -1155,32 +1163,64 @@ function hostAuthority(headers) {
   }
 }
 
+/** 把存储里的记录解成密钥 Buffer；格式不对返回 undefined。 */
+function storedSecretBuffer(record) {
+  if (record === undefined || record === null) return undefined
+  if (record.kind !== 'grant') return undefined
+  const payload = record.payload
+  if (payload === null || typeof payload !== 'object') return undefined
+  if (payload.version !== STORED_SECRET_VERSION) return undefined
+  const decoded = fromBase64url(payload.secret)
+  if (decoded === undefined || decoded.length !== SESSION_SECRET_BYTES) return undefined
+  return decoded
+}
+
 /**
- * 换掉 DSH 浏览器会话 cookie 的签名密钥，从而**立刻吊销所有已登录的会话**。
+ * 取得（或首次生成）**本插件自己的**会话签名密钥。
+ *
+ * 存在 credentials 里（持久），所以 DSH 重启后旧 cookie 依然有效；这也正是「换密钥」
+ * 必须连它一起换的原因。
+ * @param scope - 带 `credentials` 的上下文。
+ * @returns 密钥 Buffer；credentials 不可用时 undefined（此时插件退化成不签发 cookie）。
+ */
+async function loadOrCreateSecret(scope) {
+  const credentials = scope.get('credentials', false)
+  if (credentials === undefined || typeof credentials.modifyRecord !== 'function') return undefined
+  const generated = base64url(randomBytes(SESSION_SECRET_BYTES))
+  const written = await credentials.modifyRecord(AUTH_RECORD_KEY, (current) => {
+    if (storedSecretBuffer(current) !== undefined) return Promise.resolve(undefined)
+    return Promise.resolve({ kind: 'grant', payload: { version: STORED_SECRET_VERSION, secret: generated } })
+  })
+  const secret = storedSecretBuffer(written)
+  if (secret === undefined) throw new Error('会话密钥记录格式不可用（credentials 里的 dsh-tailscale-remote/browser-session）')
+  return secret
+}
+
+/**
+ * 换掉本插件会话 cookie 的签名密钥，从而**立刻吊销所有已登录的会话**。
  *
  * 为什么换密钥必须连这一步一起做：登录链接（`/remote/<密钥>`）只负责**换取**一张
- * 会话 cookie。密钥泄露后，如果对方已经用它登录过，他手里那张 cookie 是用
- * `browserAuth.secret` 签名的、**有效期 10 年**，换登录密钥完全不影响它。
- * 要让泄露的密钥真正失效，签名密钥也得换。
+ * 会话 cookie。密钥泄露后，如果对方已经用它登录过，他手里那张 cookie 是用**会话密钥**
+ * 签名的、**有效期 10 年**，换登录密钥完全不影响它。要让泄露的密钥真正失效，
+ * 会话密钥也得换。
  *
- * 两处都要改，缺一不可：
+ * 三件事缺一不可：
  *  1. credentials 记录（**持久**）—— 否则 DSH 一重启就把旧密钥读回来，旧 cookie 复活。
- *  2. 活着的 `browserAuth.secret`（**立即生效**）—— 它按引用比较签名，改了就当场失效。
- * @param scope - 带 `connection` / `credentials` 的上下文。
+ *  2. 活着的 `runtime.secret`（**立即生效**）—— 它按引用比较签名，改了就当场失效。
+ *  3. 关掉所有已建立的 Peer（**立刻踢掉**）—— 旧 cookie 签出来的连接不会因为密钥换了
+ *     就自己断，必须主动 dispose。
+ * @param scope - 带 `credentials` 的上下文。
+ * @param runtime - 活状态；换完写回 `runtime.secret`。
  * @returns 新的密钥字节。
- * @throws 服务缺席、或写入没有真正落到那条记录上时（绝不假装成功）。
+ * @throws credentials 不可用、或写入没有真正落到那条记录上时（绝不假装成功）。
  */
-async function rotateSessionSecret(scope) {
+async function rotateSessionSecret(scope, runtime) {
   const credentials = scope.get('credentials', false)
   if (credentials === undefined || typeof credentials.modifyRecord !== 'function') {
     throw new Error('读不到 credentials 服务，无法吊销已登录的会话')
   }
-  const connection = scope.get('connection', false)
-  if (connection?.browserAuth === undefined) {
-    throw new Error('读不到 connection.browserAuth，无法吊销已登录的会话')
-  }
 
-  const secret = randomBytes(SESSION_SECRET_BYTES).toString('base64url')
+  const secret = base64url(randomBytes(SESSION_SECRET_BYTES))
   const written = await credentials.modifyRecord(AUTH_RECORD_KEY, () =>
     Promise.resolve({
       kind: 'grant',
@@ -1194,8 +1234,24 @@ async function rotateSessionSecret(scope) {
     throw new Error('会话密钥没有写入成功（credentials 记录未更新）')
   }
 
-  connection.browserAuth.secret = Buffer.from(secret, 'base64url')
-  return connection.browserAuth.secret
+  const next = Buffer.from(secret, 'base64url')
+  runtime.secret = next
+  // 换了密钥还不够：已经建立起来的连接是用旧 cookie 换来的 Peer，必须主动关掉。
+  await dropAllSessions(runtime)
+  return next
+}
+
+/**
+ * 关掉所有已建立的远程会话。
+ *
+ * 顺序有意为之：**先**清掉表、**再**逐个 dispose。dispose 会触发 `signal.abort`，而
+ * 我们自己的 abort 监听器里还会读这张表 —— 先清表可以避免在遍历中途改集合。
+ * @param runtime - 活状态。
+ */
+async function dropAllSessions(runtime) {
+  const sessions = [...runtime.sessions.values()]
+  runtime.sessions.clear()
+  await Promise.allSettled(sessions.map((session) => session.peer.dispose?.()))
 }
 
 /**
@@ -1246,11 +1302,26 @@ function statePayload(config, runtime) {
  *
  * 换密钥时**必须先撤掉旧的**：路由表按 `(kind, path)` 去重，路径变了不会报冲突，
  * 于是旧链接会继续可用 —— 那会让「换完之后旧链接立刻失效」变成谎话。
+ *
+ * ## 为什么挂在 `webserver/request` waterfall 上，而不是 `webServer.register`
+ *
+ * DSH 0.3.0 起 `webServer.register` 的 `auth` **默认是 `required`**（升级指南
+ * v0.2.2-rc.2 / connection-page-peer）。登录入口的全部意义就是「还没有任何凭证的人
+ * 打进来换一张 cookie」，一旦默认 `required`，请求在进入 handler 之前就被拒成 401，
+ * 铸 cookie 的那段代码永远跑不到。
+ *
+ * 而 `auth: 'anonymous'` 也不是解药：`connection` 的 `webserver/authorize` 监听器对
+ * **anonymous 路由同样执行源检查**（`isTrustedRequest`），于是从别的 App 点链接过来时
+ * `Sec-Fetch-Site: cross-site` 会先被拦成 403 —— 手机上「点一下就登录」正是这么用的。
+ *
+ * `webserver/request` 是 waterfall，跑在路由匹配与准入**之前**，因此既能绕开 `required`，
+ * 也能绕开 cross-site 源检查。代价是这条路径上的一切都要自己负责：只认 GET/HEAD、
+ * 只认本插件的登录密钥、其余请求原样 `next()`。
  * @param runtime - 活状态；`webScope` 缺席时什么都不做。
- * @param connection - `connection` 服务（取签名密钥用）。
+ * @param connection - `connection` 服务（旧 DSH 上取回落用的签名密钥）。
  * @param config - 归一化后的配置。
  * @param authority - `<dnsName>:<httpsPort>`。
- * @param secret - 要用的密钥。
+ * @param secret - 要用的登录密钥。
  * @returns 新路径；装不上时返回 undefined。
  */
 function installLoginRoute(runtime, connection, config, authority, secret) {
@@ -1265,41 +1336,62 @@ function installLoginRoute(runtime, connection, config, authority, secret) {
   const path = `/remote/${secret}`
   const dispose = webScope.effect(
     () =>
-      webServer.register({
-        kind: 'exact',
-        path,
-        handler: (req, res) => {
-          if (req.method !== 'GET' && req.method !== 'HEAD') {
-            res.writeHead(405)
-            res.end()
-            return
-          }
-          // 首选：自己铸 cookie，一跳到位（见 mintSessionCookie 的说明）。
-          const minted = mintSessionCookie(connection, authority, config.cookieMaxAgeDays * 86400000)
-          if (minted !== undefined) {
-            res.writeHead(302, {
-              location: `https://${authority}/`,
-              'set-cookie': sessionCookieHeader(minted),
-              'cache-control': 'no-store',
-              'referrer-policy': 'no-referrer',
-            })
-            res.end()
-            return
-          }
-          // 回落：拿不到签名密钥时走 DSH 自己的令牌链。
-          res.writeHead(302, {
-            location: runtime.handoffUrl ?? `https://${authority}/`,
+      webScope.on('webserver/request', async (request, response, next) => {
+        const target = new URL(request.url ?? '/', 'http://dsh.invalid')
+        if (target.pathname !== path) {
+          await next()
+          return
+        }
+        if (request.socket?.destroyed || response.destroyed || request.signal?.aborted) return
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { 'cache-control': 'no-store' })
+          response.end()
+          return
+        }
+
+        // 首选：自己铸 cookie，一跳到位（见 mintOwnCookie 的说明）。
+        const minted = mintSessionCookie(runtime, connection, authority, config.cookieMaxAgeDays * 86400000)
+        if (minted !== undefined) {
+          response.writeHead(302, {
+            location: `https://${authority}/`,
+            'set-cookie': sessionCookieHeader(minted),
             'cache-control': 'no-store',
             'referrer-policy': 'no-referrer',
           })
-          res.end()
-        },
+          response.end()
+          return
+        }
+        // 回落：拿不到签名密钥时走 DSH 自己的令牌链。
+        response.writeHead(302, {
+          location: runtime.handoffUrl ?? `https://${authority}/`,
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+        })
+        response.end()
       }),
     'tailscale-remote: login route',
   )
 
   runtime.login = { secret, path, dispose }
   return path
+}
+
+/**
+ * 铸一张本插件的会话 cookie。
+ *
+ * 两条路：**自己签**（0.3.0 起的主路），或旧 DSH 上回落铸 DSH 自己的 cookie。
+ * 把「该走哪条」收在一处，是为了让「换密钥补发 cookie」和「登录入口铸 cookie」永远
+ * 用同一个口径 —— 两处口径不一致的话，换完密钥那台设备会莫名其妙掉线。
+ * @param runtime - 活状态（取 `runtime.secret`）。
+ * @param connection - `connection` 服务（只在回落路上用）。
+ * @param authority - 目标 authority。
+ * @param maxAgeMilliseconds - 有效期（毫秒）。
+ * @returns 铸好的 cookie；两条路都走不通时 undefined。
+ */
+function mintSessionCookie(runtime, connection, authority, maxAgeMilliseconds) {
+  const own = mintOwnCookie(authority, runtime?.secret, maxAgeMilliseconds)
+  if (own !== undefined) return own
+  return mintLegacyCookie(connection, authority, maxAgeMilliseconds)
 }
 
 /**
@@ -1328,19 +1420,14 @@ async function rotateLoginSecret(scope, config, runtime, deps = REAL_DEPS, reque
 
   // 先吊销会话，再装新路由：反过来的话，若吊销失败就已经把新密钥写出去了，
   // 用户会以为换成功了，而泄露的那张 cookie 还活着。
-  if (config.revokeSessionsOnRotate) await rotateSessionSecret(scope)
+  if (config.revokeSessionsOnRotate) await rotateSessionSecret(scope, runtime)
 
   const secret = randomBytes(24).toString('base64url')
   const loginPath = installLoginRoute(runtime, connection, config, state.authority, secret)
   if (loginPath === undefined) throw new Error('webServer 不可用，换不了密钥')
 
   const loginUrl = `https://${state.authority}${loginPath}`
-  let handoffUrl = state.plainUrl
-  try {
-    handoffUrl = connection?.authenticatedUrl?.(state.plainUrl) ?? state.plainUrl
-  } catch {
-    handoffUrl = state.plainUrl
-  }
+  const handoffUrl = state.plainUrl
 
   const next = {
     ...state,
@@ -1360,7 +1447,7 @@ async function rotateLoginSecret(scope, config, runtime, deps = REAL_DEPS, reque
   // 浏览器会直接忽略。
   let stayedSignedIn = false
   if (config.revokeSessionsOnRotate && typeof requestingAuthority === 'string' && requestingAuthority !== '') {
-    const minted = mintSessionCookie(connection, requestingAuthority, config.cookieMaxAgeDays * 86400000)
+    const minted = mintSessionCookie(runtime, connection, requestingAuthority, config.cookieMaxAgeDays * 86400000)
     if (minted !== undefined) stayedSignedIn = true
     return {
       loginUrl,
@@ -1817,13 +1904,96 @@ function registerAdminRoutes(scope, config, runtime, deps = REAL_DEPS) {
 }
 
 /**
- * 本次运行的活状态。
+ * 给一个已校验的 cookie 会话取（或建）对应的 Peer。
  *
- * 设置页那一行要能回答「现在到哪一步了」，而 `setup` 的返回值只够写日志；
- * 这里把阶段、错误、状态快照和已装的登录路由都挂在一个对象上，`apply` 建一次、
- * `setup` 往里写、管理端点读。
- * @param undo - 本次运行的回滚清单（换密钥时要更新它的 loginPath）。
+ * 为什么要按 fingerprint 复用：一个浏览器的每个请求都会带同一张 cookie，每次新建
+ * Peer 会让 `deviceHub` 把同一台设备当成无数台，而且换密钥时根本关不干净。
+ * @param scope - 带 `connection` 的上下文。
+ * @param runtime - 活状态（会话表挂在它上面）。
+ * @param fingerprint - cookie 正文（一个会话一个，见 `mintOwnCookie`）。
+ * @param expiresAt - cookie 到期时间（毫秒时间戳）。
+ * @returns 该会话的 Peer；无法创建时 undefined。
  */
+function sessionPeer(scope, runtime, fingerprint, expiresAt) {
+  const existing = runtime.sessions.get(fingerprint)
+  if (existing !== undefined && !existing.peer.signal.aborted) return existing.peer
+
+  const connection = scope.get('connection', false)
+  if (typeof connection?.createPeer !== 'function') return undefined
+  let peer
+  try {
+    // `interactions: 'answer'` 是远程端的实际用法：手机上要能回答问题、批准审批。
+    peer = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
+  } catch {
+    return undefined
+  }
+  const record = { peer, expiresAt }
+  runtime.sessions.set(fingerprint, record)
+  // Peer 被销毁（换密钥、cookie 过期、连接关掉）时把表里的记录一起摘掉，
+  // 否则表会随着会话数无限长下去。
+  peer.signal.addEventListener(
+    'abort',
+    () => {
+      if (runtime.sessions.get(fingerprint) === record) runtime.sessions.delete(fingerprint)
+    },
+    { once: true },
+  )
+  return peer
+}
+
+/**
+ * 注册本插件自己的认证 provider。
+ *
+ * ## 为什么必须自己注册
+ *
+ * DSH 0.3.0 起，浏览器凭证校验搬到了 `@deepseek-ai/dsh-host-authentication-token`，
+ * `connection` 只留一个空的 `connection.authentication` 注册表（升级指南
+ * v0.2.2-rc.2 / connection-page-peer）。别人签的 cookie，这个注册表一律不认；插件想让
+ * 自己签的 cookie 生效，唯一合法的路就是 `connection.authentication.register()`。
+ *
+ * provider 的契约（`ConnectionAuthentication.authenticate`）：拿到请求头事实，返回
+ * 一个 **Peer** 表示认下了，返回 `undefined` 表示不认。返回值必须是活的 Peer，否则
+ * `/api` 那条 `auth: 'required'` 路由会以 503 收场。
+ *
+ * **绝不能抛**：注册表里任一 provider 抛异常只会让整条链以 503 结束，而这里
+ * 「cookie 不对」是完全正常的日常情况。
+ * @param scope - 带 `connection` 的上下文。
+ * @param config - 归一化后的配置。
+ * @param runtime - 活状态。
+ * @returns provider 的 disposer；注册表不可用时 undefined。
+ */
+function installAuthentication(scope, config, runtime) {
+  const connection = scope.get('connection', false)
+  const registry = connection?.['connection.authentication'] ?? scope.get('connection.authentication', false)
+  if (registry === undefined || typeof registry.register !== 'function') {
+    scope.logger.warn('tailscale-remote: 拿不到 connection.authentication，远程页面会要求 DSH 自己的令牌登录')
+    return undefined
+  }
+
+  const provider = {
+    authenticate(request) {
+      try {
+        if (runtime.secret === undefined) return undefined
+        const authority = hostAuthority(request?.headers)
+        if (authority === undefined) return undefined
+        // 只认本插件发的 authority：别的 authority 的 cookie 拿来用等于越权。
+        if (runtime.state !== undefined && authority !== runtime.state.authority) return undefined
+        const cookieHeader = headerValue(request?.headers, 'cookie')
+        const verified = verifyOwnCookie(cookieHeader, authority, runtime.secret)
+        if (verified === undefined) return undefined
+        if (verified.expiresAt <= Date.now()) return undefined
+        return sessionPeer(scope, runtime, verified.fingerprint, verified.expiresAt)
+      } catch (error) {
+        scope.logger.warn(`tailscale-remote: 校验远程会话时出错：${String(error?.message ?? error)}`)
+        return undefined
+      }
+    },
+  }
+
+  return scope.effect(() => registry.register(provider), 'tailscale-remote: authentication provider')
+}
+
+
 function freshRuntime(undo) {
   return {
     phase: 'starting',
@@ -1836,6 +2006,20 @@ function freshRuntime(undo) {
     login: undefined,
     /** 回落跳转用的带令牌地址。 */
     handoffUrl: undefined,
+    /**
+     * 本插件自己的会话签名密钥（Buffer）。`loadOrCreateSecret` 填，换密钥时替换。
+     *
+     * 为什么自己拿一把：DSH 0.3.0 把浏览器令牌认证拆成了独立插件，`connection.browserAuth`
+     * 整个消失。借它的密钥签名会静默拿到 undefined，登录与换密钥双双失效。
+     */
+    secret: undefined,
+    /**
+     * 已建立的远程会话：`fingerprint → { peer, expiresAt }`。
+     *
+     * 认证 provider 每认下一个 cookie 就确保这里有对应的一条；换密钥时按这张表把
+     * 所有连接**主动关掉**（只换密钥的话，已建立的连接不会自己断）。
+     */
+    sessions: new Map(),
     /**
      * 「切至完整模式」授权窗口的截止时间（毫秒时间戳）。0 / 缺席 = 没有授权。
      *
@@ -1904,6 +2088,11 @@ export function apply(ctx, rawConfig) {
 
     registerAdminRoutes(scope, config, runtime)
 
+    // 认证 provider 必须**早于**任何请求装上：它是「远程页面能不能过 /api 的
+    // auth: required」的唯一依据。挂在这里而不是 setup 里，是因为 setup 要等
+    // tailscale 起来才走到，而设置页在启动阶段就要能读状态。
+    installAuthentication(scope, config, runtime)
+
     // 状态通知：采集端不依赖 tailscale / webServer，只要插件启用就挂上。
     //
     // 监听器跟着 fiber 走（`scope.effect`），插件卸载就摘掉；采集本身在总开关关掉时
@@ -1958,6 +2147,7 @@ const REAL_DEPS = {
   persistState,
   loadState,
   ensureLoginSecret,
+  loadOrCreateSecret,
   announce,
   launchGui,
   resolveGui,
@@ -2077,23 +2267,36 @@ async function setup(scope, config, undo, deps = REAL_DEPS, runtime = freshRunti
   const plainUrl = `https://${authority}/`
   const connection = scope.get('connection')
 
-  // 把登录 cookie 的有效期拉长。DSH 默认 30 天，对「手机随时连」太短。
-  // `connection.browserAuth.maxAgeMilliseconds` 是**活的**字段：authorizeIndex 种 cookie 时
-  // 用它算 expiresAt / Max-Age，isAuthenticated 校验时也用它，所以在这里改立刻就生效。
+  // 本插件自己的会话签名密钥（持久，存在 credentials 里）。
+  // 拿不到就退化成「不签发 cookie」：远程页面仍可用 DSH 自己的令牌链接打开，
+  // 只是存不了书签 —— 比让整条链路炸掉好。
+  if (runtime.secret === undefined) {
+    try {
+      runtime.secret = await deps.loadOrCreateSecret(scope)
+    } catch (error) {
+      logger.warn(`tailscale-remote: 建会话密钥失败（${String(error?.message ?? error)}），登录链接将退化成一次性令牌`)
+    }
+  }
+  if (runtime.secret === undefined) {
+    logger.warn('tailscale-remote: 没有会话密钥，手机书签链接不可用（远程页面仍可用 DSH 令牌链接）')
+  } else {
+    logger.info(`tailscale-remote: 会话 cookie 有效期 ${String(config.cookieMaxAgeDays)} 天（本插件自己签名）`)
+  }
+
+  // 旧 DSH（≤0.2.x）上顺手把 DSH 自己的 cookie 有效期也拉长。
+  // 0.3.0 起 `connection.browserAuth` 已不存在，这段只是回落，别当成主路径。
   if (config.cookieMaxAgeDays > 0) {
     const maxAgeMilliseconds = config.cookieMaxAgeDays * 86400000
     const auth = connection?.browserAuth
     if (auth !== undefined && Number.isSafeInteger(Date.now() + maxAgeMilliseconds)) {
       auth.maxAgeMilliseconds = maxAgeMilliseconds
-      logger.info(`tailscale-remote: 登录 cookie 有效期设为 ${String(config.cookieMaxAgeDays)} 天`)
-    } else {
-      logger.warn('tailscale-remote: 读不到 connection.browserAuth，cookie 有效期沿用 DSH 默认值')
+      logger.info(`tailscale-remote: 旧 DSH 的登录 cookie 有效期设为 ${String(config.cookieMaxAgeDays)} 天`)
     }
   }
 
   let handoffUrl = plainUrl
   try {
-    // authenticatedUrl 会把本进程的启动令牌加到链接上；首次打开会种下 cookie。
+    // 旧 DSH 上 authenticatedUrl 会把本进程的启动令牌加到链接上；0.3.0 起它没了。
     handoffUrl = connection?.authenticatedUrl?.(plainUrl) ?? plainUrl
   } catch {
     handoffUrl = plainUrl
@@ -2240,6 +2443,16 @@ export const internals = {
   ensureRunning,
   ensureLoginSecret,
   mintSessionCookie,
+  mintOwnCookie,
+  mintLegacyCookie,
+  verifyOwnCookie,
+  ownCookieName,
+  legacyCookieName,
+  readCookie,
+  loadOrCreateSecret,
+  installAuthentication,
+  sessionPeer,
+  dropAllSessions,
   sessionCookieHeader,
   statePayload,
   installLoginRoute,
