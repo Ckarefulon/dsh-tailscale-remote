@@ -13,6 +13,7 @@ import {
   LITE_REQUIRED,
   LITE_ROUTE,
   LITE_SEEDS,
+  LITE_SKIP_IMMEDIATE,
   LITE_VERSION,
   NOTIFY_CLIENT_MARKER,
   composeComboBody,
@@ -35,6 +36,7 @@ function graphOf(rows, batches) {
       rev: `rev-${row.id}`,
       ...(row.inject === undefined ? {} : { inject: row.inject }),
       ...(row.external === undefined ? {} : { external: row.external }),
+      ...(row.immediately === undefined ? {} : { immediately: row.immediately }),
     })),
     batches: batches ?? [
       { phase: 'bootstrap', url: 'plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=b', rev: 'b', entries: ['@deepseek-ai/dsh-client-modules'] },
@@ -315,11 +317,13 @@ test('运行时模块表包必须显式进种子（它们不在任何 inject/ext
   // 漏掉的后果不是「少个按钮」，是整个页面崩：
   //   "6 required entries did not activate" + 满屏
   //   `require("react/jsx-runtime") missed the module table`。
-  // 所以这三条必须既是种子、又是必需包。
+  // 所以这几条必须既是种子、又是必需包。
   const runtimeModules = [
     '@deepseek-ai/dsh-client-ui-react',
     '@deepseek-ai/dsh-client-ui-slots',
     '@deepseek-ai/dsh-client-ui-primitives',
+    // ui-sidebar-right 用它。漏了只会报 sidebar-right 一条，然后 ui-chat 卡 pending。
+    '@deepseek-ai/dsh-client-ui-dockkit',
   ]
   for (const id of runtimeModules) {
     assert.ok(LITE_SEEDS.includes(id), `${id} 必须进种子，否则 require() 找不到它`)
@@ -332,6 +336,44 @@ test('运行时模块表包必须显式进种子（它们不在任何 inject/ext
   assert.ok(lite !== undefined)
   for (const id of runtimeModules) assert.ok(lite.ids.includes(id), `${id} 必须留在精简图里`)
   assert.ok(!lite.ids.includes('@deepseek-ai/dsh-unwanted'))
+})
+
+test('immediately 行自动进精简图（模块表提供者只能靠这条规则补齐）', () => {
+  // client-modules 写死的规则：只有 `immediately` 行能在任何 bundle 被 import 之前
+  // 执行，所以**只有它们能给模块表提供条目**。消费者用 require() 点名那些条目，
+  // 而那条边不在插件图上 —— 白名单闭包看不见。
+  //
+  // 所以 composeLiteGraph 必须自动收编所有 immediately 行，否则每升级一次 DSH
+  // 就可能漏一个提供者，表现为「页面能开但某个区域整体消失」。
+  const full = graphOf([
+    ...LITE_SEEDS.map((id) => ({ id })),
+    // 一个不在种子、不在任何 inject 边上、但 immediately 的「提供者」。
+    { id: '@deepseek-ai/dsh-some-provider', immediately: true },
+    // 一个普通包，必须仍然被裁掉。
+    { id: '@deepseek-ai/dsh-unwanted' },
+  ])
+  const lite = composeLiteGraph(full)
+  assert.ok(lite !== undefined)
+  assert.ok(lite.ids.includes('@deepseek-ai/dsh-some-provider'), 'immediately 行必须自动带上')
+  assert.ok(!lite.ids.includes('@deepseek-ai/dsh-unwanted'), '普通包仍然要裁掉')
+})
+
+test('client-hmr 绝不自动带进来（它会把完整图推回页面）', () => {
+  // 它是 immediately 行，但带上就等于把精简撤销：客户端收到完整图后会把裁掉的包
+  // 全部重新拉一遍。所以必须在 LITE_SKIP_IMMEDIATE 里。
+  assert.ok(LITE_SKIP_IMMEDIATE.includes('@deepseek-ai/dsh-client-hmr'))
+
+  const full = graphOf([
+    ...LITE_SEEDS.map((id) => ({ id })),
+    { id: '@deepseek-ai/dsh-client-hmr', immediately: true },
+  ])
+  const lite = composeLiteGraph(full)
+  assert.ok(lite !== undefined)
+  assert.ok(!lite.ids.includes('@deepseek-ai/dsh-client-hmr'), 'hmr 绝不能进精简图')
+
+  // 显式传入 skipImmediate 也必须能覆盖默认值（调用方要能改）。
+  const withHmr = composeLiteGraph(full, { skipImmediate: [] })
+  assert.ok(withHmr.ids.includes('@deepseek-ai/dsh-client-hmr'))
 })
 
 test('精简种子不含那几项（设置页 / 轨迹 / 附件 / 引用 / 快捷键 UI）', () => {

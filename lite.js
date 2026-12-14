@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto'
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib'
 
 /** 精简组合的版本号；白名单或拼装方式变了就 +1（会进合并请求的 rev，从而失效缓存）。 */
-export const LITE_VERSION = 2
+export const LITE_VERSION = 3
 
 /** 精简页面的插件资源路由。刻意不用 `/plugins`（那是 client-modules 的前缀路由，重复注册会抛）。 */
 export const LITE_ROUTE = '/remote-lite-plugins'
@@ -58,6 +58,11 @@ export const LITE_REQUIRED = [
   // 同理：这两条也是纯运行时 `require()` 的模块表包，不在任何 inject 边上。
   '@deepseek-ai/dsh-client-ui-slots',
   '@deepseek-ai/dsh-client-ui-primitives',
+  // `ui-sidebar-right` 通过 `require("@deepseek-ai/dsh-client-ui-dockkit/client")` 拿它，
+  // 同样是纯运行时引用。漏了它的表现很有迷惑性：只有 sidebar-right 一条报 import failed，
+  // 然后 `ui-chat` 卡在 `pending (waiting for service: sidebarRight)` —— 页面能开、会话能看，
+  // 但右侧栏整块消失，看起来像「功能被裁掉了」而不是「坏了」。
+  '@deepseek-ai/dsh-client-ui-dockkit',
   '@deepseek-ai/dsh-client-ui-renderer',
   '@deepseek-ai/dsh-client-ui-layout',
   '@deepseek-ai/dsh-client-ui-conversation',
@@ -90,6 +95,20 @@ export const LITE_REQUIRED = [
  * 但这几项里 `sidebarRight` 是 `ui-chat`/`ui-reference` 的**硬依赖服务**，所以
  * 不能直接从图里删（详见 LITE_SERVICE_KEEP）。
  */
+/**
+ * `immediately: true` 的行里，**故意不带**进精简图的那些。
+ *
+ * `composeLiteGraph` 会自动收编所有 `immediately` 行（它们是唯一能给模块表提供条目的
+ * 包，见那里的说明），这里是唯一的例外清单。每一条都要写清为什么能省。
+ */
+export const LITE_SKIP_IMMEDIATE = [
+  // 它会把**完整**插件图通过 `/plugins/events` 推回页面，客户端随即把裁掉的包全部
+  // 重新拉一遍 —— 精简就白做了。手机也不需要热更新。
+  '@deepseek-ai/dsh-client-hmr',
+  // 桌面端专用的检查器面板；手机上不显示，且体积不小。
+  '@deepseek-ai/dsh-experimental-inspector',
+]
+
 export const LITE_SEEDS = [
   '@deepseek-ai/dsh-client-connection',
   '@deepseek-ai/dsh-client-modules',
@@ -98,6 +117,7 @@ export const LITE_SEEDS = [
   '@deepseek-ai/dsh-client-ui-react',
   '@deepseek-ai/dsh-client-ui-slots',
   '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-dockkit',
   '@deepseek-ai/dsh-client-locale',
   '@deepseek-ai/dsh-client-shortcuts',
   '@deepseek-ai/dsh-client-resources',
@@ -329,6 +349,7 @@ export function composeLiteGraph(graph, options = {}) {
     byId.set(entry.id, entry)
   }
   // 核心包缺一个就整体放弃：宁可用完整页面，也不发一个进不去设置页的残缺页面。
+
   for (const id of required) if (!byId.has(id)) return undefined
 
   const keep = new Set()
@@ -337,6 +358,33 @@ export function composeLiteGraph(graph, options = {}) {
     const id = stripClientSuffix(seed)
     if (byId.has(id) && !keep.has(id)) queue.push(id)
   }
+
+  /**
+   * **自动**带上所有 `immediately: true` 的行（除黑名单）。
+   *
+   * 这是这套白名单唯一无法靠闭包解决的漏洞，而且已经踩了两次（React 运行时、
+   * ui-dockkit），所以改成自动推导而不是靠人记得往种子里加。
+   *
+   * 依据是 client-modules 自己写死的一条规则（见其 lib 顶部注释）：
+   * > A provided id has no supplier that a consumer could name, so only an
+   * > `immediately` row, whose script runs before any bundle is imported, may
+   * > provide one.
+   *
+   * 也就是说：**能往模块表里塞条目的包，必然带 `immediately: true`**。这些条目
+   * （`react`、`react/jsx-runtime`、`ui-primitives/client` 之类）被消费者用
+   * `require()` 直接点名，而那条边**不在插件图的 inject/external 上** —— 闭包看不见它，
+   * 只能靠这条规则补齐。反过来，`immediately: true` 也不等于「一定被用到」，所以
+   * 仍然允许用 `skipImmediate` 排掉个别包。
+   */
+  const skipImmediate = new Set((options.skipImmediate ?? LITE_SKIP_IMMEDIATE).map(stripClientSuffix))
+  for (const entry of graph.entries) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string') continue
+    if (entry.immediately !== true) continue
+    if (skipImmediate.has(entry.id)) continue
+    if (!byId.has(entry.id)) continue
+    if (!keep.has(entry.id)) queue.push(entry.id)
+  }
+
   while (queue.length > 0) {
     const id = queue.pop()
     if (keep.has(id)) continue
