@@ -335,12 +335,16 @@ brotli q5 约 0.89 MB、gzip level 6 约 1.06 MB。插件自己压并**缓存**�
 
 ### 关于「永久不过期」
 
-DSH 把 cookie 有效期上限写死在 `connection` 的 `cookieMaxAgeDays` 里，并且校验时要求
-`expiresAt - issuedAt <= maxAgeMilliseconds` —— 所以**自己造一个超长 cookie 是无效的**，
-必须改这个上限。本插件启动时会直接改 `connection.browserAuth.maxAgeMilliseconds`，
-默认给 10 年（`3650` 天），够用且不会溢出 JS 安全整数范围。
+cookie 的有效期**由本插件自己决定**（`cookieMaxAgeDays`，默认 `3650` 天），因为 cookie
+也是本插件自己签的：签名密钥存在 credentials 的 `dsh-tailscale-remote/browser-session`
+记录里，校验走本插件注册给 `connection.authentication` 的 provider。
 
-想更长就把它调大（比如 `36500` = 100 年）；`0` 表示完全不动 DSH 的默认 30 天。
+> 早期版本借 DSH 自己的 `connection.browserAuth.secret` 签名。**DSH 0.3.0 起那条路没了**：
+> 浏览器令牌认证被拆成独立插件 `@deepseek-ai/dsh-host-authentication-token`，
+> `browserAuth` / `authenticatedUrl` / `authorizeIndex` 全部移除（升级指南
+> `v0.2.2-rc.2 / connection-page-peer`）。插件从 0.8.0 起自带密钥与 provider。
+
+想更长就把它调大（比如 `36500` = 100 年）；`0` 仍然表示「不额外延长」。
 
 ## 为什么不能只调 `tailscale up`
 
@@ -400,20 +404,29 @@ Trusted Publisher **只能绑到 registry 上已存在的包**，所以**首次�
 ## 安全边界
 
 这条路由**只对你的 tailnet 可见**（Tailscale Serve 的默认范围，不是 Funnel），也就是说
-只有登录到你这个 tailnet 的设备能连上。DSH 自己的浏览器鉴权（30 天签名 cookie）仍然
-生效，两层是叠加的。
+只有登录到你这个 tailnet 的设备能连上。**本插件自己签发并校验会话 cookie**（默认 10 年），
+它通过 `connection.authentication.register()` 注册成一个认证 provider，因此
+`/api` 那条 `auth: 'required'` 路由认可本插件的远程会话；DSH 自己的令牌登录也照常可用，
+两层是叠加的。
 
-设置页那一行背后的两个端点注册在 DSH 自己的 `/api` 前缀路由上
+设置页那一行背后的端点注册在 DSH 自己的 `/api` 前缀路由上
 （`connection.fetch`），因此**直接白拿 DSH 的 Host/Origin fence 与浏览器 cookie 鉴权**：
 未登录的请求在到达插件之前就被 401 挡掉了。它们也刻意**不用**
 `webServer.register({ kind: 'exact', path: '/api/...' })` —— `webserver` 的 `match()`
 先查 exact 表，那样会**抢先命中**并遮掉整条 `/api` 路由，把 fence 和鉴权一起绕过去。
+
+**唯一例外是登录入口 `/remote/<密钥>`**：它必须能被**还没有任何凭证**的请求命中，而且必须
+容忍手机从别的 App 点进来（`Sec-Fetch-Site: cross-site`）。所以它挂在
+`webserver/request` waterfall 上 —— 那是路由匹配与准入**之前**的一层，既绕开
+`auth: 'required'` 的默认值，也绕开 `connection` 的 cross-site 源检查。这条路径上的一切
+（方法、密钥、cookie 名）都由本插件自己把关。
 
 | 端点 | 作用 |
 | --- | --- |
 | `GET /api/dsh-tailscale-remote/state` | 当前阶段、手机链接、能否换密钥、换密钥会不会踢设备、精简模式是否可用、现在这一版会不会被裁（`lite`）、完整页授权窗口还开着没有（`liteFullGranted`）。不缓存。 |
 | `POST /api/dsh-tailscale-remote/rotate` | 换一把新登录密钥，并（默认）吊销所有已登录的会话；给发起方补发一张新 cookie。 |
 | `POST /api/dsh-tailscale-remote/lite` | 切一次页面版本（`{ enabled: true|false }`）。`enabled=false` 开一个 **20 秒的一次性完整页授权窗口**，`enabled=true` 立刻撤销。**不写盘、不记住选择**：远程端下次连上来还是精简页。只有真的有 Web 渲染路径时才可用。 |
+| `GET /remote/<密钥>` | 登录入口：302 到根路径并种下会话 cookie。挂在 `webserver/request` 上，不需要任何既有凭证。 |
 
 精简模式的合并请求走插件自己的前缀路由 `/remote-lite-plugins/...`，**不是** `/plugins` ——
 后者已经是 `@deepseek-ai/dsh-client-modules` 的前缀路由，重复注册会直接抛错。
@@ -424,23 +437,27 @@ Trusted Publisher **只能绑到 registry 上已存在的包**，所以**首次�
 
 ### 「更换密钥」到底吊销了什么
 
-DSH 的浏览器鉴权有两把独立的密钥，别把它们混为一谈：
+这里有**两把独立的密钥**，别把它们混为一谈：
 
 | | 作用 | 换了它会怎样 |
 | --- | --- | --- |
-| **登录密钥**（本插件的 `/remote/<密钥>`） | 换取会话 cookie 的入口 | 旧链接立刻 404 |
-| **会话签名密钥**（`connection.browserAuth.secret`，存在 credentials 的 `client-connection/browser-session` 记录里） | 给会话 cookie 签名 | 所有已发出的 cookie 立刻验不过 |
+| **登录密钥**（本插件的 `/remote/<密钥>`） | 换取会话 cookie 的入口 | 旧链接立刻失效（404/401） |
+| **会话签名密钥**（存在 credentials 的 `dsh-tailscale-remote/browser-session` 记录里） | 给会话 cookie 签名 | 所有已发出的 cookie 立刻验不过 |
 
 **只换登录密钥是不够的**：泄露的链接如果已经被用过，对方手里那张 cookie 由第二把密钥
 签名、有效期 10 年，换第一把对它毫无影响。所以默认两把一起换（`revokeSessionsOnRotate`）。
 
-实现上两处都要改，缺一不可：credentials 记录（**持久**，否则 DSH 一重启就把旧密钥读回来、
-旧 cookie 复活）和活着的 `browserAuth.secret`（**立即生效**，它按引用逐字比较签名）。
-写入后会**回读确认**：写错记录键或被只读来源遮蔽时 `modifyRecord` 会「成功返回但记录没变」，
-不校验的话就是「报成功、实则没换」。
+实现上三件事缺一不可：credentials 记录（**持久**，否则 DSH 一重启就把旧密钥读回来、
+旧 cookie 复活）、活着的 `runtime.secret`（**立即生效**），以及**主动 dispose 所有已建立的
+Peer**（已建立的连接不会因为密钥换了就自己断）。写入后会**回读确认**：写错记录键或被只读
+来源遮蔽时 `modifyRecord` 会「成功返回但记录没变」，不校验的话就是「报成功、实则没换」。
 
-想彻底踢掉已登录设备也可以直接去改 DSH 自己的凭据 —— 那等于把第二把密钥换掉，效果一样，
-但会一并影响其它依赖它的东西；用本插件这一行更精确，而且会顺手把新链接给你。
+> 本插件**不用** DSH 自己的 `client-connection/browser-session` 记录，也不碰
+> `dsh-auth-*` cookie 名。DSH 0.3.0 的 Token 插件会顺手过期掉同 authority 下的
+> `dsh-auth-<43 位>` cookie，共用名字会让两边互相清掉对方的会话。
+
+想彻底踢掉已登录设备也可以直接去改 DSH 自己的凭据 —— 但那只影响 DSH 自己的会话，
+对本插件的远程会话无效；用本插件这一行更精确，而且会顺手把新链接给你。
 
 插件**不会覆盖** 7259 上已有的、指向别处的 Serve 配置：检测到冲突就只记日志、不动手。
 唯一会接管的情况是发现一条指向**另一个回环端口**的陈旧路由（通常是上次 DSH 换了端口
