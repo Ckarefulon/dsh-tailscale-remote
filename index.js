@@ -23,7 +23,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -434,29 +434,155 @@ async function ensureLoginSecret(scope, config, deps) {
   return randomBytes(24).toString('base64url')
 }
 
-/** DSH 的浏览器会话 cookie 前缀（与 client-connection 的 `COOKIE_PREFIX` 一致）。 */
-const COOKIE_PREFIX = 'dsh-auth-'
+/**
+ * 本插件自己签发的浏览器 cookie 前缀。
+ *
+ * 刻意**不用** `dsh-auth-`：那是 DSH 自带 Token 插件
+ * （`@deepseek-ai/dsh-host-authentication-token`）的名字空间。同一个 authority 下两条
+ * cookie 同名会互相覆盖，而且 Token 换密钥时会顺手把 `dsh-auth-<43 位>` 形态的 cookie
+ * 全部过期掉（`supersededCookieNames`），我们的会话会被一起清掉。
+ */
+const OWN_COOKIE_PREFIX = 'dsh-tailscale-'
+
+/** 旧 DSH（≤0.2.x）上 DSH 自己的浏览器会话 cookie 前缀，只用于回落铸造。 */
+const LEGACY_COOKIE_PREFIX = 'dsh-auth-'
 
 /** base64url 编码（与 DSH 内部实现逐字一致：+→-、/→_、去掉尾部 =）。 */
 function base64url(buffer) {
   return buffer.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
 }
 
+/** base64url 解码；非法输入返回 undefined（绝不抛）。 */
+function fromBase64url(text) {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/u.test(text)) return undefined
+  const decoded = Buffer.from(text.replaceAll('-', '+').replaceAll('_', '/'), 'base64')
+  // 回编码比对：`Buffer.from(..., 'base64')` 会静默丢掉非法字符，不比对就等于放行。
+  return base64url(decoded) === text ? decoded : undefined
+}
+
 /**
- * 直接**铸造** DSH 的浏览器会话 cookie。
+ * 从 `Cookie` 头里取一个 cookie 的值。
+ * @param header - 原始 `Cookie` 头。
+ * @param name - cookie 名。
+ * @returns 值；没有这个 cookie 时 undefined。
+ */
+function readCookie(header, name) {
+  if (typeof header !== 'string' || header === '') return undefined
+  for (const part of header.split(';')) {
+    const at = part.indexOf('=')
+    if (at === -1) continue
+    if (part.slice(0, at).trim() !== name) continue
+    return part.slice(at + 1).trim()
+  }
+  return undefined
+}
+
+/**
+ * 从 `Headers` 或普通对象里读一个头。
+ * @param headers - 请求头。
+ * @param name - 小写头名。
+ * @returns 头值；缺席或非字符串时 undefined。
+ */
+function headerValue(headers, name) {
+  if (headers === undefined || headers === null) return undefined
+  if (typeof headers.get === 'function') {
+    const value = headers.get(name)
+    return typeof value === 'string' ? value : undefined
+  }
+  const value = headers[name]
+  return typeof value === 'string' ? value : undefined
+}
+
+/** 一个 authority 对应的 cookie 名（按 authority 派生，多个 authority 互不覆盖）。 */
+function ownCookieName(authority) {
+  return OWN_COOKIE_PREFIX + base64url(createHash('sha256').update(authority).digest())
+}
+
+/** 旧 DSH 的 cookie 名（与 `client-connection` 的派生方式逐字一致）。 */
+function legacyCookieName(authority) {
+  return LEGACY_COOKIE_PREFIX + base64url(createHash('sha256').update(authority).digest())
+}
+
+/**
+ * 铸造**本插件自己**的浏览器会话 cookie。
  *
  * 为什么要自己铸：DSH 正常流程是「带 `?token=` 访问 → 303 + Set-Cookie → 跳回 `/`」。
  * 这条链在手机浏览器上很脆（跨站跳转 + `SameSite=Strict`：从别的 App 点进来时，
  * 后续请求可能不带 cookie，于是又看到那句未授权提示）。自己铸就只要一跳：
  * `/remote/<密钥>` → 302 到 `/` **同时把 cookie 种下去**，而且可以用 `SameSite=Lax`。
  *
- * 格式必须和 `client-connection` 完全一致，否则 `isAuthenticated` 验不过：
- *   cookie 名 = `dsh-auth-` + base64url(sha256(authority))
- *   值       = `v1.` + base64url(JSON) + `.` + base64url(HMAC-SHA256(secret, base64url(JSON)))
- *   JSON     = { version: 1, authority, issuedAt, expiresAt }
- * @returns 铸好的 cookie；拿不到签名密钥时返回 undefined（调用方回落到令牌跳转）。
+ * 值格式：`v1.` + base64url(JSON) + `.` + base64url(HMAC-SHA256(secret, base64url(JSON)))，
+ * JSON = `{ version: 1, authority, issuedAt, expiresAt, nonce }`。
+ * `nonce` 让「同一毫秒、同一 authority 的两个会话」不会共用同一个 Peer。
+ *
+ * **不用 DSH 的 `browserAuth.secret`**：DSH 0.3.0 起把浏览器令牌认证拆成了独立插件
+ * （`@deepseek-ai/dsh-host-authentication-token`），`connection.browserAuth` 被整个移除，
+ * 升级指南 v0.2.2-rc.2 / connection-page-peer 写明了这一点。拿它签名会得到 undefined，
+ * 于是「换密钥」和「登录」双双静默失效。
+ * @param authority - `<dnsName>:<httpsPort>`。
+ * @param secret - 本插件的签名密钥（Buffer）。
+ * @param maxAgeMilliseconds - cookie 有效期（毫秒）。
+ * @returns 铸好的 cookie；密钥或 authority 不可用时 undefined。
  */
-function mintSessionCookie(connection, authority, maxAgeMilliseconds) {
+function mintOwnCookie(authority, secret, maxAgeMilliseconds) {
+  if (!Buffer.isBuffer(secret) || secret.length === 0) return undefined
+  if (typeof authority !== 'string' || authority === '') return undefined
+  const issuedAt = Date.now()
+  const expiresAt = issuedAt + maxAgeMilliseconds
+  if (!Number.isSafeInteger(expiresAt)) return undefined
+  const payload = { version: 1, authority, issuedAt, expiresAt, nonce: base64url(randomBytes(16)) }
+  const body = base64url(Buffer.from(JSON.stringify(payload), 'utf8'))
+  const signature = base64url(createHmac('sha256', secret).update(body).digest())
+  return {
+    name: ownCookieName(authority),
+    value: `v1.${body}.${signature}`,
+    maxAgeSeconds: Math.floor(maxAgeMilliseconds / 1000),
+    expiresAt,
+    // 一个会话的身份就是它的正文：正文里带 nonce，所以不同次登录天然不同。
+    fingerprint: body,
+  }
+}
+
+/**
+ * 校验本插件签发的 cookie。
+ * @param cookieHeader - 原始 `Cookie` 头。
+ * @param authority - 本次请求的 authority（`Host` 头原样）。
+ * @param secret - 本插件的签名密钥。
+ * @returns `{ fingerprint, expiresAt }`；无效、过期或 authority 不符时 undefined。
+ */
+function verifyOwnCookie(cookieHeader, authority, secret) {
+  if (typeof authority !== 'string' || authority === '') return undefined
+  if (!Buffer.isBuffer(secret) || secret.length === 0) return undefined
+  const raw = readCookie(cookieHeader, ownCookieName(authority))
+  if (raw === undefined) return undefined
+  const parts = raw.split('.')
+  if (parts.length !== 3 || parts[0] !== 'v1') return undefined
+  const body = parts[1]
+  const expected = createHmac('sha256', secret).update(body).digest()
+  const actual = fromBase64url(parts[2])
+  if (actual === undefined || actual.length !== expected.length || !timingSafeEqual(actual, expected)) return undefined
+  const decoded = fromBase64url(body)
+  if (decoded === undefined) return undefined
+  let payload
+  try {
+    payload = JSON.parse(decoded.toString('utf8'))
+  } catch {
+    return undefined
+  }
+  if (payload === null || typeof payload !== 'object') return undefined
+  if (payload.version !== 1 || payload.authority !== authority) return undefined
+  if (!Number.isSafeInteger(payload.expiresAt) || payload.expiresAt <= Date.now()) return undefined
+  return { fingerprint: body, expiresAt: payload.expiresAt }
+}
+
+/**
+ * 旧 DSH（≤0.2.x）的回落：直接铸造 DSH 自己的浏览器会话 cookie。
+ *
+ * 0.3.0 起这条路走不通（`connection.browserAuth` 已移除），保留它只是为了让插件在旧
+ * DSH 上仍然可用。调用方必须先确认 `connection.browserAuth` 真的在。
+ * @returns 铸好的 cookie；拿不到签名密钥时 undefined。
+ */
+function mintLegacyCookie(connection, authority, maxAgeMilliseconds) {
   const secret = connection?.browserAuth?.secret
   if (!Buffer.isBuffer(secret) || secret.length === 0) return undefined
   const issuedAt = Date.now()
@@ -465,7 +591,7 @@ function mintSessionCookie(connection, authority, maxAgeMilliseconds) {
   const body = base64url(Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), 'utf8'))
   const signature = base64url(createHmac('sha256', secret).update(body).digest())
   return {
-    name: COOKIE_PREFIX + base64url(createHash('sha256').update(authority).digest()),
+    name: legacyCookieName(authority),
     value: `v1.${body}.${signature}`,
     maxAgeSeconds: Math.floor(maxAgeMilliseconds / 1000),
     expiresAt,
