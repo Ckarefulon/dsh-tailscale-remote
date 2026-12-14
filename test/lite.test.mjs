@@ -13,6 +13,7 @@ import {
   LITE_REQUIRED,
   LITE_ROUTE,
   LITE_SEEDS,
+  LITE_VERSION,
   NOTIFY_CLIENT_MARKER,
   composeComboBody,
   composeLiteGraph,
@@ -172,8 +173,12 @@ test('rev 跟着成员变化，缓存不会串味', () => {
   // 同样的输入应当得到同样的 rev（否则每次渲染 index 都换 URL，缓存全废）。
   assert.equal(appBatch(a).rev, appBatch(b).rev)
   // 版本号一变 rev 必须变，否则浏览器会拿旧缓存里的旧包。
-  const v2 = composeLiteGraph(graphOf([...LITE_SEEDS.map((id) => ({ id })), { id: '@deepseek-ai/a' }]), { version: 2 })
-  assert.notEqual(appBatch(a).rev, appBatch(v2).rev)
+  // 用「默认版本 + 1」而不是写死某个数字：写死的话每次升 LITE_VERSION 都要来改这里，
+  // 而且改漏了这条断言会静默失效（相等就报错，但报错原因会误导人）。
+  const bumped = composeLiteGraph(graphOf([...LITE_SEEDS.map((id) => ({ id })), { id: '@deepseek-ai/a' }]), {
+    version: LITE_VERSION + 1,
+  })
+  assert.notEqual(appBatch(a).rev, appBatch(bumped).rev)
 })
 
 test('stripClientSuffix 只剥末尾的 /client', () => {
@@ -300,6 +305,34 @@ test('rewriteIndex：没找到任何 preload 也照样换图（不靠预载行�
 })
 
 // —— 界面裁剪与压缩 ————————————————————————————————————————————————————————
+
+test('运行时模块表包必须显式进种子（它们不在任何 inject/external 边上）', () => {
+  // 这条是踩过的坑：DSH 0.3.0 把 React 19 从「bootstrap 段自带」改成了
+  // `@deepseek-ai/dsh-client-ui-react` 这个普通客户端插件，而所有 UI 包都是通过
+  // `require("react")` / `require("react/jsx-runtime")` 拿它的 —— **那条边不出现在
+  // 插件图的 inject/external 上**，闭包永远算不到。
+  //
+  // 漏掉的后果不是「少个按钮」，是整个页面崩：
+  //   "6 required entries did not activate" + 满屏
+  //   `require("react/jsx-runtime") missed the module table`。
+  // 所以这三条必须既是种子、又是必需包。
+  const runtimeModules = [
+    '@deepseek-ai/dsh-client-ui-react',
+    '@deepseek-ai/dsh-client-ui-slots',
+    '@deepseek-ai/dsh-client-ui-primitives',
+  ]
+  for (const id of runtimeModules) {
+    assert.ok(LITE_SEEDS.includes(id), `${id} 必须进种子，否则 require() 找不到它`)
+    assert.ok(LITE_REQUIRED.includes(id), `${id} 必须进必需包，缺了就该整体放弃精简`)
+  }
+
+  // 再验一次行为：只有种子、没有 inject 边，也必须被保留下来。
+  const full = graphOf([...LITE_SEEDS.map((id) => ({ id })), { id: '@deepseek-ai/dsh-unwanted' }])
+  const lite = composeLiteGraph(full)
+  assert.ok(lite !== undefined)
+  for (const id of runtimeModules) assert.ok(lite.ids.includes(id), `${id} 必须留在精简图里`)
+  assert.ok(!lite.ids.includes('@deepseek-ai/dsh-unwanted'))
+})
 
 test('精简种子不含那几项（设置页 / 轨迹 / 附件 / 引用 / 快捷键 UI）', () => {
   const dropped = [

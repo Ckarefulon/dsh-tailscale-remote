@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto'
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib'
 
 /** 精简组合的版本号；白名单或拼装方式变了就 +1（会进合并请求的 rev，从而失效缓存）。 */
-export const LITE_VERSION = 1
+export const LITE_VERSION = 2
 
 /** 精简页面的插件资源路由。刻意不用 `/plugins`（那是 client-modules 的前缀路由，重复注册会抛）。 */
 export const LITE_ROUTE = '/remote-lite-plugins'
@@ -49,6 +49,15 @@ const HASH_REVISION_LENGTH = 12
 export const LITE_REQUIRED = [
   '@deepseek-ai/dsh-client-modules',
   '@deepseek-ai/dsh-client-connection',
+  // React 运行时。**0.3.0 起它不再是 bootstrap 段自带的，而是一个普通客户端插件**
+  // （`dsh-client-ui-react` 往模块表里塞 `react` / `react/jsx-runtime` /
+  // `react-dom` / `react-dom/client`）。所有 UI 包都通过 `require("react")` 拿它，
+  // 而那条边**不出现在插件图的 inject/external 上**，闭包算不出来 —— 漏了它，
+  // 整个页面就是「6 required entries did not activate」+ 满屏 import failed。
+  '@deepseek-ai/dsh-client-ui-react',
+  // 同理：这两条也是纯运行时 `require()` 的模块表包，不在任何 inject 边上。
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-primitives',
   '@deepseek-ai/dsh-client-ui-renderer',
   '@deepseek-ai/dsh-client-ui-layout',
   '@deepseek-ai/dsh-client-ui-conversation',
@@ -84,6 +93,11 @@ export const LITE_REQUIRED = [
 export const LITE_SEEDS = [
   '@deepseek-ai/dsh-client-connection',
   '@deepseek-ai/dsh-client-modules',
+  // React 19 运行时 + 两个运行时模块表包。三者都只通过 `require()` 被引用，
+  // **不在**任何 inject/external 边上，所以必须显式当种子（见 LITE_REQUIRED 的说明）。
+  '@deepseek-ai/dsh-client-ui-react',
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-primitives',
   '@deepseek-ai/dsh-client-locale',
   '@deepseek-ai/dsh-client-shortcuts',
   '@deepseek-ai/dsh-client-resources',
