@@ -32,6 +32,8 @@ function fakeDeps(overrides = {}) {
     // 默认没有历史状态 → 每次生成新密钥；个别用例覆盖它来验证「跨重启复用」。
     loadState: async () => undefined,
     ensureLoginSecret: async () => 'test-secret-0123456789abcdef',
+    // 本插件自己的会话签名密钥。测试固定一把，绝不碰真实 credentials。
+    loadOrCreateSecret: async () => Buffer.alloc(32, 5),
     ...overrides,
   }
   return deps
@@ -41,12 +43,13 @@ function fakeDeps(overrides = {}) {
 function fakeScope({ port = 19387, trusted = [] } = {}) {
   const logs = []
   const routes = []
+  const requestListeners = []
   const store = {
     webServer: { port },
     connection: {
       trustedHosts: trusted,
       authenticatedUrl: (u) => `${u}?token=abc`,
-      // 真实的 connection 上有这个活的 BrowserAuth 实例；插件会改它的 maxAgeMilliseconds。
+      // 旧 DSH（≤0.2.x）才有这个活的 BrowserAuth 实例；0.3.0 起它被整个移除。
       browserAuth: { maxAgeMilliseconds: 30 * 86400000 },
     },
   }
@@ -57,9 +60,22 @@ function fakeScope({ port = 19387, trusted = [] } = {}) {
       return () => {}
     },
   }
+  const fakeWebScope = {
+    get: (name) => (name === 'webServer' ? fakeWebServer : undefined),
+    on: (event, listener) => {
+      if (event !== 'webserver/request') throw new Error(`未预期的 scope.on(${event})`)
+      requestListeners.push(listener)
+      return () => {
+        const at = requestListeners.indexOf(listener)
+        if (at !== -1) requestListeners.splice(at, 1)
+      }
+    },
+    effect: (fn) => fn(),
+  }
   return {
     logs,
     routes,
+    requestListeners,
     store,
     logger: {
       info: (m) => logs.push(`info:${m}`),
@@ -67,11 +83,7 @@ function fakeScope({ port = 19387, trusted = [] } = {}) {
       error: (m) => logs.push(`error:${m}`),
     },
     get: (name) => store[name],
-    inject: (_deps, callback) =>
-      callback({
-        get: (name) => (name === 'webServer' ? fakeWebServer : undefined),
-        effect: (fn) => fn(),
-      }),
+    inject: (_deps, callback) => callback(fakeWebScope),
   }
 }
 
@@ -378,27 +390,40 @@ test('loginRoute=false 时不注册登录入口，也不写 loginSecret', async 
 })
 
 test('登录入口的处理器：没有签名密钥时回落到令牌跳转，非 GET 405', async () => {
-  const deps = fakeDeps({ ensureLoginSecret: async () => 'SECRET_abcdefghijklmnopqrst' })
+  // 显式把会话密钥拿掉，才测得到回落分支。
+  const deps = fakeDeps({
+    ensureLoginSecret: async () => 'SECRET_abcdefghijklmnopqrst',
+    loadOrCreateSecret: async () => undefined,
+  })
   const scope = fakeScope()
   const undo = { trustedHost: undefined, createdRoute: false, startedTailscale: false, binary: undefined }
 
   await setup(scope, CONFIG, undo, deps)
 
-  const route = scope.routes.find((r) => r.path === '/remote/SECRET_abcdefghijklmnopqrst')
-  assert.ok(route !== undefined, '必须注册这条 exact 路由')
-  assert.equal(route.kind, 'exact', 'exact 才能盖过 SPA 的 fallback')
+  const listener = scope.requestListeners[0]
+  assert.ok(listener !== undefined, '登录入口必须挂在 webserver/request 上（0.3.0 起 webServer.register 默认 auth:required）')
 
   const seen = []
   const res = {
     writeHead: (code, headers) => seen.push({ code, headers }),
     end: () => {},
   }
-  route.handler({ method: 'GET' }, res)
+  const request = (method, url) => ({
+    method,
+    url,
+    headers: { host: 'host.ts.net:7259' },
+    socket: { destroyed: false },
+  })
+  await listener(request('GET', '/remote/SECRET_abcdefghijklmnopqrst'), res, async () => seen.push({ next: true }))
   assert.equal(seen[0].code, 302)
   assert.equal(seen[0].headers.location, 'https://host.ts.net:7259/?token=abc')
 
-  route.handler({ method: 'POST' }, res)
+  await listener(request('POST', '/remote/SECRET_abcdefghijklmnopqrst'), res, async () => seen.push({ next: true }))
   assert.equal(seen[1].code, 405)
+
+  // 不是这条路径的请求必须原样放行，否则整站都会被这条监听器吞掉。
+  await listener(request('GET', '/api/whatever'), res, async () => seen.push({ next: true }))
+  assert.equal(seen.at(-1).next, true, '无关路径必须 next()')
 })
 
 test('能拿到签名密钥时：自己铸 cookie，一跳直达根路径（不再走令牌链）', async () => {
@@ -409,26 +434,34 @@ test('能拿到签名密钥时：自己铸 cookie，一跳直达根路径（不�
 
   await setup(scope, CONFIG, undo, deps)
 
-  const route = scope.routes.find((r) => r.path === '/remote/SECRET_abcdefghijklmnopqrst')
+  const listener = scope.requestListeners[0]
   const seen = []
-  route.handler({ method: 'GET' }, { writeHead: (c, h) => seen.push({ c, h }), end: () => {} })
+  await listener(
+    { method: 'GET', url: '/remote/SECRET_abcdefghijklmnopqrst', headers: { host: 'host.ts.net:7259' }, socket: { destroyed: false } },
+    { writeHead: (c, h) => seen.push({ c, h }), end: () => {} },
+    async () => seen.push({ next: true }),
+  )
 
   assert.equal(seen[0].c, 302)
   assert.equal(seen[0].h.location, 'https://host.ts.net:7259/', '直接跳根路径，不再经过 ?token=')
   const cookie = seen[0].h['set-cookie']
-  assert.ok(cookie.startsWith('dsh-auth-'), 'cookie 名必须是 DSH 的前缀，否则 isAuthenticated 找不到')
+  // 必须是本插件自己的前缀：与 DSH 的 `dsh-auth-` 同名会互相覆盖，
+  // 而且 Token 换密钥时会把 `dsh-auth-<43 位>` 形态的 cookie 一起过期掉。
+  assert.ok(cookie.startsWith('dsh-tailscale-'), 'cookie 名必须是本插件自己的前缀')
+  assert.equal(cookie.startsWith('dsh-auth-'), false, '不能占用 DSH 自己的 cookie 名')
   assert.match(cookie, /; HttpOnly/)
   assert.match(cookie, /SameSite=Lax/, 'Lax 而不是 Strict —— 从别的 App 点进来时也要带上 cookie')
   assert.match(cookie, /Path=\//)
 })
 
-test('铸出来的 cookie 与 client-connection 的 encodeCookie 同构', async () => {
+test('铸出来的 cookie 能验过，且换了密钥就验不过', () => {
   const secret = Buffer.alloc(32, 9)
   const authority = 'host.ts.net:7259'
-  const minted = internals.mintSessionCookie({ browserAuth: { secret } }, authority, 3650 * 86400000)
+  const minted = internals.mintOwnCookie(authority, secret, 3650 * 86400000)
 
   const b64url = (b) => b.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
-  assert.equal(minted.name, `dsh-auth-${b64url(createHash('sha256').update(authority).digest())}`)
+  assert.equal(minted.name, internals.ownCookieName(authority))
+  assert.equal(minted.name, `dsh-tailscale-${b64url(createHash('sha256').update(authority).digest())}`)
 
   const parts = minted.value.split('.')
   assert.equal(parts.length, 3)
@@ -439,11 +472,37 @@ test('铸出来的 cookie 与 client-connection 的 encodeCookie 同构', async 
   assert.equal(payload.version, 1)
   assert.equal(payload.authority, authority, 'authority 必须与请求的 Host 一致')
   assert.ok(payload.expiresAt > payload.issuedAt)
-  assert.ok(payload.expiresAt - payload.issuedAt <= 3650 * 86400000, 'DSH 会校验这个上限')
+  assert.equal(typeof payload.nonce, 'string', 'nonce 让同一毫秒的两个会话不会共用 Peer')
+
+  // 正向：自己铸的自己验得过。
+  const verified = internals.verifyOwnCookie(`${minted.name}=${minted.value}`, authority, secret)
+  assert.ok(verified !== undefined)
+  assert.equal(verified.fingerprint, parts[1])
+
+  // 反向：密钥一换、authority 一改就都验不过。
+  assert.equal(internals.verifyOwnCookie(`${minted.name}=${minted.value}`, authority, Buffer.alloc(32, 8)), undefined)
+  assert.equal(internals.verifyOwnCookie(`${minted.name}=${minted.value}`, 'other.ts.net:7259', secret), undefined)
+  assert.equal(internals.verifyOwnCookie(`${minted.name}=${parts[0]}.${parts[1]}.${parts[2]}x`, authority, secret), undefined)
+  assert.equal(internals.verifyOwnCookie('', authority, secret), undefined)
+})
+
+test('过期 cookie 验不过（expiresAt 是硬边界）', () => {
+  const secret = Buffer.alloc(32, 3)
+  const authority = 'host.ts.net:7259'
+  const minted = internals.mintOwnCookie(authority, secret, -1000)
+  assert.ok(minted !== undefined, '负数有效期也照铸，判定在 verify 里')
+  assert.equal(internals.verifyOwnCookie(`${minted.name}=${minted.value}`, authority, secret), undefined)
 })
 
 test('拿不到签名密钥时不铸 cookie（回落到令牌链，不抛）', () => {
-  assert.equal(internals.mintSessionCookie({ browserAuth: {} }, 'h:1', 1000), undefined)
-  assert.equal(internals.mintSessionCookie(undefined, 'h:1', 1000), undefined)
-  assert.equal(internals.mintSessionCookie({ browserAuth: { secret: 'not-a-buffer' } }, 'h:1', 1000), undefined)
+  assert.equal(internals.mintOwnCookie('h:1', undefined, 1000), undefined)
+  assert.equal(internals.mintOwnCookie('h:1', Buffer.alloc(0), 1000), undefined)
+  assert.equal(internals.mintOwnCookie('', Buffer.alloc(32, 1), 1000), undefined)
+  assert.equal(internals.mintOwnCookie('h:1', 'not-a-buffer', 1000), undefined)
+  // 旧 DSH 的回落路：没有 browserAuth 就返回 undefined。
+  assert.equal(internals.mintLegacyCookie({ browserAuth: {} }, 'h:1', 1000), undefined)
+  assert.equal(internals.mintLegacyCookie(undefined, 'h:1', 1000), undefined)
+  assert.equal(internals.mintLegacyCookie({ browserAuth: { secret: 'not-a-buffer' } }, 'h:1', 1000), undefined)
+  // 两条路都走不通时，合并入口返回 undefined。
+  assert.equal(internals.mintSessionCookie({ secret: undefined }, undefined, 'h:1', 1000), undefined)
 })

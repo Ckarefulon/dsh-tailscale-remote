@@ -1963,34 +1963,38 @@ function sessionPeer(scope, runtime, fingerprint, expiresAt) {
  * @returns provider 的 disposer；注册表不可用时 undefined。
  */
 function installAuthentication(scope, config, runtime) {
-  const connection = scope.get('connection', false)
-  const registry = connection?.['connection.authentication'] ?? scope.get('connection.authentication', false)
-  if (registry === undefined || typeof registry.register !== 'function') {
-    scope.logger.warn('tailscale-remote: 拿不到 connection.authentication，远程页面会要求 DSH 自己的令牌登录')
-    return undefined
-  }
+  // `connection.authentication` 是 DSH 自己的服务键（`ConnectionAuthentication` 用
+  // `super(ctx, "connection.authentication")` 提供）。它是**兄弟**插件提供的服务，
+  // 到达时机与本插件没有顺序保证，所以走 inject 而不是一次性 `get`。
+  scope.inject(['connection.authentication'], (authScope) => {
+    const registry = authScope.get('connection.authentication', false)
+    if (registry === undefined || typeof registry.register !== 'function') {
+      scope.logger.warn('tailscale-remote: 拿不到 connection.authentication，远程页面会要求 DSH 自己的令牌登录')
+      return
+    }
 
-  const provider = {
-    authenticate(request) {
-      try {
-        if (runtime.secret === undefined) return undefined
-        const authority = hostAuthority(request?.headers)
-        if (authority === undefined) return undefined
-        // 只认本插件发的 authority：别的 authority 的 cookie 拿来用等于越权。
-        if (runtime.state !== undefined && authority !== runtime.state.authority) return undefined
-        const cookieHeader = headerValue(request?.headers, 'cookie')
-        const verified = verifyOwnCookie(cookieHeader, authority, runtime.secret)
-        if (verified === undefined) return undefined
-        if (verified.expiresAt <= Date.now()) return undefined
-        return sessionPeer(scope, runtime, verified.fingerprint, verified.expiresAt)
-      } catch (error) {
-        scope.logger.warn(`tailscale-remote: 校验远程会话时出错：${String(error?.message ?? error)}`)
-        return undefined
-      }
-    },
-  }
+    const provider = {
+      authenticate(request) {
+        try {
+          if (runtime.secret === undefined) return undefined
+          const authority = hostAuthority(request?.headers)
+          if (authority === undefined) return undefined
+          // 只认本插件发的 authority：别的 authority 的 cookie 拿来用等于越权。
+          if (runtime.state !== undefined && authority !== runtime.state.authority) return undefined
+          const cookieHeader = headerValue(request?.headers, 'cookie')
+          const verified = verifyOwnCookie(cookieHeader, authority, runtime.secret)
+          if (verified === undefined) return undefined
+          if (verified.expiresAt <= Date.now()) return undefined
+          return sessionPeer(scope, runtime, verified.fingerprint, verified.expiresAt)
+        } catch (error) {
+          scope.logger.warn(`tailscale-remote: 校验远程会话时出错：${String(error?.message ?? error)}`)
+          return undefined
+        }
+      },
+    }
 
-  return scope.effect(() => registry.register(provider), 'tailscale-remote: authentication provider')
+    runtime.authDispose = authScope.effect(() => registry.register(provider), 'tailscale-remote: authentication provider')
+  })
 }
 
 

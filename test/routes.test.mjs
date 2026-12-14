@@ -17,6 +17,7 @@ const {
   rotateLoginSecret,
   freshRuntime,
   installLoginRoute,
+  installAuthentication,
   createLiteController,
   STATE_PATH,
   ROTATE_PATH,
@@ -44,6 +45,10 @@ function fakeScope({ routes = [], webRoutes = [], secret = Buffer.alloc(32, 5), 
   const registered = []
   const credentialWrites = []
   const records = new Map()
+  // `webserver/request` waterfall 的监听器。登录入口挂在它上面（见 installLoginRoute 的
+  // 说明：0.3.0 起 webServer.register 默认 auth:required，登录入口必须在准入之前跑）。
+  const requestListeners = []
+  const peers = []
   // 照抄真实 modifyRecord 的语义：mutate 返回 undefined 表示「不改」，
   // 否则写入并返回**写入后**的记录（调用方靠回读确认有没有真的落地）。
   const credentials = {
@@ -70,6 +75,34 @@ function fakeScope({ routes = [], webRoutes = [], secret = Buffer.alloc(32, 5), 
     trustedHosts: [],
     authenticatedUrl: (url) => `${url}?token=abc`,
     browserAuth: { secret, maxAgeMilliseconds: 30 * 86400000 },
+    // 0.3.0 的认证注册表：插件往这里注册 provider，我们记下来供测试驱动。
+    authentication: {
+      providers: [],
+      register(provider) {
+        connection.authentication.providers.push(provider)
+        return () => {
+          const at = connection.authentication.providers.indexOf(provider)
+          if (at !== -1) connection.authentication.providers.splice(at, 1)
+        }
+      },
+    },
+    createPeer: (options) => {
+      const listeners = []
+      const peer = {
+        options,
+        signal: {
+          aborted: false,
+          addEventListener: (_type, fn) => listeners.push(fn),
+        },
+        dispose: async () => {
+          if (peer.signal.aborted) return
+          peer.signal.aborted = true
+          for (const fn of listeners) fn()
+        },
+      }
+      peers.push(peer)
+      return peer
+    },
     fetch: {
       register: (route) => {
         fetchRoutes.push(route)
@@ -77,11 +110,13 @@ function fakeScope({ routes = [], webRoutes = [], secret = Buffer.alloc(32, 5), 
       },
     },
   }
-  const store = { connection, webServer, credentials }
+  const store = { connection, webServer, credentials, 'connection.authentication': connection.authentication }
   return {
     logs,
     fetchRoutes,
     registered,
+    requestListeners,
+    peers,
     credentialWrites,
     credentials,
     store,
@@ -91,9 +126,25 @@ function fakeScope({ routes = [], webRoutes = [], secret = Buffer.alloc(32, 5), 
       error: (m) => logs.push(`error:${m}`),
     },
     get: (name) => store[name],
+    on: (event, listener) => {
+      if (event !== 'webserver/request') throw new Error(`未预期的 scope.on(${event})`)
+      requestListeners.push(listener)
+      return () => {
+        const at = requestListeners.indexOf(listener)
+        if (at !== -1) requestListeners.splice(at, 1)
+      }
+    },
     inject: (_deps, callback) =>
       callback({
         get: (name) => store[name],
+        on: (event, listener) => {
+          if (event !== 'webserver/request') throw new Error(`未预期的 scope.on(${event})`)
+          requestListeners.push(listener)
+          return () => {
+            const at = requestListeners.indexOf(listener)
+            if (at !== -1) requestListeners.splice(at, 1)
+          }
+        },
         effect: (fn) => fn(),
       }),
     effect: (fn) => {
@@ -227,8 +278,8 @@ test('换密钥：装了新路由、撤了旧的、写了盘、活状态也更�
   // 先装上「旧」的那一条，模拟真实运行时。
   const oldPath = installLoginRoute(runtime, scope.get('connection'), CONFIG, 'host.ts.net:7259', 'OLD')
   assert.equal(oldPath, '/remote/OLD')
-  assert.equal(scope.registered.length, 1)
-  assert.equal(scope.registered[0].path, '/remote/OLD')
+  assert.equal(scope.requestListeners.length, 1, '登录入口挂在 webserver/request 上')
+  assert.equal(scope.registered.length, 0, '不该往 webServer 上注册 exact 路由（默认 auth:required 会把它挡死）')
 
   const persisted = []
   const result = await rotateLoginSecret(scope, CONFIG, runtime, {
@@ -239,15 +290,10 @@ test('换密钥：装了新路由、撤了旧的、写了盘、活状态也更�
   assert.notEqual(result.loginPath, '/remote/OLD')
   assert.equal(result.loginUrl, `https://host.ts.net:7259${result.loginPath}`)
 
-  // 关键：旧路由必须**已经不在**路由表里。只加新不减旧的话，旧链接照样能用，
+  // 关键：旧监听器必须**已经不在**表里。只加新不减旧的话，旧链接照样能用，
   // 那「换完之后旧链接立刻失效」就是句谎话。
-  assert.equal(scope.registered.length, 1, '旧路由必须被撤掉')
-  assert.equal(scope.registered[0].path, result.loginPath)
-  assert.equal(
-    scope.registered.some((r) => r.path === '/remote/OLD'),
-    false,
-    '旧路径不能还在表里',
-  )
+  assert.equal(scope.requestListeners.length, 1, '旧登录入口必须被撤掉')
+  assert.equal(scope.registered.length, 0, '始终不往 webServer 注册')
 
   // 落盘的内容必须是新的。
   assert.equal(persisted.length, 1)
@@ -373,6 +419,7 @@ function readyRuntime(scope, authority = 'host.ts.net:7259') {
   runtime.webScope = scope
   runtime.phase = 'ready'
   runtime.handoffUrl = `https://${authority}/?token=abc`
+  runtime.secret = Buffer.alloc(32, 5)
   runtime.state = {
     url: `https://${authority}/?token=abc`,
     plainUrl: `https://${authority}/`,
@@ -387,28 +434,31 @@ function readyRuntime(scope, authority = 'host.ts.net:7259') {
 
 const noPersist = { persistState: async () => {} }
 
-test('换密钥同时吊销会话：写入正确的 credentials 记录，并换掉活着的签名密钥', async () => {
+test('换密钥同时吊销会话：写入自己的 credentials 记录，并换掉活着的签名密钥', async () => {
   const scope = fakeScope()
   const runtime = readyRuntime(scope)
-  const before = scope.store.connection.browserAuth.secret
+  const before = runtime.secret
 
   await rotateLoginSecret(scope, CONFIG, runtime, noPersist, 'host.ts.net:7259')
 
-  // 1) 持久化：必须写进 client-connection 那条会话记录，否则重启后旧 cookie 复活。
+  // 1) 持久化：必须写进本插件自己的会话记录，否则重启后旧 cookie 复活。
   assert.equal(scope.credentialWrites.length, 1, '必须恰好写一次会话密钥')
   const write = scope.credentialWrites[0]
   assert.equal(write.key, internals.AUTH_RECORD_KEY)
-  assert.equal(write.key, 'client-connection/browser-session', '键写错就会静默写到别的记录上')
+  // **不能**复用 DSH 自己的 `client-connection/browser-session`：那是 Token 插件的记录，
+  // 共用会互相踢下线，0.3.0 起还会让 DSH 拿我们的密钥去验它自己的 cookie。
+  assert.equal(write.key, 'dsh-tailscale-remote/browser-session', '键写错就会静默写到别的记录上')
+  assert.notEqual(write.key, 'client-connection/browser-session', '绝不能与 DSH 自己的会话记录同名')
   assert.equal(write.record.kind, 'grant')
   assert.equal(write.record.payload.version, 1)
   const written = write.record.payload.secret
   assert.equal(typeof written, 'string')
-  assert.equal(Buffer.from(written, 'base64url').byteLength, 32, '长度必须与 client-connection 的 SECRET_BYTES 一致')
+  assert.equal(Buffer.from(written, 'base64url').byteLength, 32, '长度必须是 32 字节（HMAC-SHA256 整块）')
   assert.notEqual(written, before.toString('base64url'))
 
   // 2) 立即生效：活着的那个密钥也必须换掉，否则旧 cookie 在本次运行内依然有效。
-  const after = scope.store.connection.browserAuth.secret
-  assert.ok(Buffer.isBuffer(after), 'browserAuth.secret 必须是 Buffer（client-connection 逐字比较它）')
+  const after = runtime.secret
+  assert.ok(Buffer.isBuffer(after), 'runtime.secret 必须是 Buffer')
   assert.equal(after.byteLength, 32)
   assert.notEqual(after.toString('hex'), before.toString('hex'))
 })
@@ -417,24 +467,44 @@ test('换密钥后，用旧签名密钥铸的 cookie 再也验不过（这才是
   const scope = fakeScope()
   const runtime = readyRuntime(scope)
   const authority = 'host.ts.net:7259'
-  const oldSecret = scope.store.connection.browserAuth.secret
+  const oldSecret = runtime.secret
 
   // 泄露场景：对方用旧密钥的登录链接换到了一张 cookie。
-  const leaked = internals.mintSessionCookie({ browserAuth: { secret: oldSecret } }, authority, 3650 * 86400000)
+  const leaked = internals.mintOwnCookie(authority, oldSecret, 3650 * 86400000)
   assert.ok(leaked !== undefined)
+  assert.ok(internals.verifyOwnCookie(`${leaked.name}=${leaked.value}`, authority, oldSecret) !== undefined)
 
   await rotateLoginSecret(scope, CONFIG, runtime, noPersist, authority)
 
-  // 用**当前**密钥重算签名：必须与泄露那张 cookie 的签名不同，否则它仍然可用。
-  const body = leaked.value.split('.')[1]
-  const live = scope.store.connection.browserAuth.secret
-  const expectedNow = createHmac('sha256', live).update(body).digest('base64url')
-  const leakedSignature = leaked.value.split('.')[2]
-  assert.notEqual(expectedNow, leakedSignature, '泄露的 cookie 必须验不过')
+  // 换完密钥后，同一张 cookie 必须验不过。
+  assert.equal(
+    internals.verifyOwnCookie(`${leaked.name}=${leaked.value}`, authority, runtime.secret),
+    undefined,
+    '泄露的 cookie 必须验不过',
+  )
+  // 反向确认：新密钥铸的 cookie 是验得过的，证明断言真的在测「换」这件事。
+  const fresh = internals.mintOwnCookie(authority, runtime.secret, 3650 * 86400000)
+  assert.ok(internals.verifyOwnCookie(`${fresh.name}=${fresh.value}`, authority, runtime.secret) !== undefined)
+})
 
-  // 反向确认：换之前它是验得过的，证明这个断言真的在测「换」这件事。
-  const expectedBefore = createHmac('sha256', oldSecret).update(body).digest('base64url')
-  assert.equal(expectedBefore, leakedSignature)
+test('换密钥会主动关掉所有已建立的会话（旧 cookie 签出来的连接不会自己断）', async () => {
+  const scope = fakeScope()
+  const runtime = readyRuntime(scope)
+  installAuthentication(scope, CONFIG, runtime)
+  const provider = scope.store.connection.authentication.providers[0]
+  assert.ok(provider !== undefined, '认证 provider 必须已注册')
+
+  const cookie = internals.mintOwnCookie('host.ts.net:7259', runtime.secret, 3650 * 86400000)
+  const peer = provider.authenticate({
+    headers: new Headers({ host: 'host.ts.net:7259', cookie: `${cookie.name}=${cookie.value}` }),
+  })
+  assert.ok(peer !== undefined, 'provider 必须认下自己签的 cookie')
+  assert.equal(runtime.sessions.size, 1)
+
+  await rotateLoginSecret(scope, CONFIG, runtime, noPersist, 'host.ts.net:7259')
+
+  assert.equal(peer.signal.aborted, true, '换密钥必须把已有连接踢掉')
+  assert.equal(runtime.sessions.size, 0, '会话表必须清空')
 })
 
 test('从哪台设备发起更换，就只有那台被补发 cookie（点按钮的不会掉线）', async () => {
@@ -450,16 +520,15 @@ test('从哪台设备发起更换，就只有那台被补发 cookie（点按钮�
   const cookie = response.headers.get('set-cookie')
   assert.ok(cookie !== null, '补发的 cookie 必须由 HTTP 头带走（放 body 里没用）')
   // cookie 名按 authority 派生：补错了 authority，浏览器会直接忽略。
-  const expectedName = `dsh-auth-${createHash('sha256').update('host.ts.net:7259').digest('base64url')}`
+  const expectedName = internals.ownCookieName('host.ts.net:7259')
   assert.ok(cookie.startsWith(`${expectedName}=`), `cookie 名必须对应发起请求的 authority，实际 ${cookie.slice(0, 40)}`)
   assert.match(cookie, /; HttpOnly/)
   assert.match(cookie, /; SameSite=Lax/)
 
   // 补发的 cookie 必须是**新**密钥签的，否则它自己立刻又被吊销了。
   const value = cookie.slice(expectedName.length + 1).split(';')[0]
-  const body = value.split('.')[1]
-  const expected = createHmac('sha256', scope.store.connection.browserAuth.secret).update(body).digest('base64url')
-  assert.equal(value.split('.')[2], expected, '补发的 cookie 必须用新密钥签名')
+  const verified = internals.verifyOwnCookie(`${expectedName}=${value}`, 'host.ts.net:7259', runtime.secret)
+  assert.ok(verified !== undefined, '补发的 cookie 必须用新密钥签名')
 
   const payload = await response.json()
   assert.equal(payload.ok, true)
