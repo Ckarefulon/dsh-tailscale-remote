@@ -28,6 +28,31 @@ export const LITE_VERSION = 3
 export const LITE_ROUTE = '/remote-lite-plugins'
 
 /**
+ * 内容哈希过的 shell 静态资源要用的缓存头 —— 与 `@deepseek-ai/dsh-client-modules`
+ * 的 `IMMUTABLE_CACHE` 逐字同口径。
+ */
+export const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable'
+
+/**
+ * 判断一个 HTTP 路径是不是「内容哈希过的外壳静态资源」。
+ *
+ * 只有这种路径可以安全地加 `immutable`：文件名里带内容哈希（Vite 产物
+ * `index-DhwETCdw.js`、`fonts/x-<hash>.woff2`），内容一变名字就变，永远不会拿旧字节。
+ * 其它固定名字的资源（`favicon.svg`、`manifest.webmanifest`、`icon-512.png`）不在
+ * `/assets/` 下、也不带哈希，一律不加，避免「更新后浏览器还用旧的」。
+ * @param pathname - URL 的 pathname（不含查询）。
+ * @returns 是否可以安全地长期缓存。
+ */
+export function isHashedShellAsset(pathname) {
+  if (typeof pathname !== 'string') return false
+  if (!pathname.startsWith('/assets/')) return false
+  if (pathname.includes('..')) return false
+  const base = pathname.slice(pathname.lastIndexOf('/') + 1)
+  // 形如 `<name>-<hash>.<ext>`；哈希允许 base64url 与 `-`（Vite 可能产生 `B-Ft6Qw2`）。
+  return /-[A-Za-z0-9_-]{6,}\.[A-Za-z0-9]+$/.test(base)
+}
+
+/**
  * 单个合并请求的 URL 上限。
  *
  * 与 `@deepseek-ai/dsh-client-modules` 的 `MAX_COMBO_URL_BYTES` 一致：它按

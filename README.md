@@ -66,8 +66,10 @@ dsh plugin --profile <profile> add -w /path/to/dsh-tailscale-remote
 3. 把 `<你的机器>.<tailnet>.ts.net:7259` 加进 DSH `/api` 的 Host 信任列表。
 4. 打印手机可用的网址，并写一份到 `$DSH_HOME/tailscale-remote.json`。
 5. **精简手机那个页面**（默认开，见下文）：只发手机真正需要的客户端插件，首屏插件
-   从约 5.3 MB gzip 降到约 1.3 MB。远程端**每次连上来都是精简页**，只有按了侧边栏底部
-   那个切换图标的那一次才发完整页（选择不保留）。桌面端不受影响。
+   从约 5.3 MB gzip 降到约 1.3 MB。远程端**默认精简**；侧边栏底部那个切换图标可以在
+   精简 / 完整之间切换，**选择会记住**（写进状态文件、跨重启保留）。桌面端不受影响。
+6. **把静态资源存到手机上**（见「缓存」一节）：插件包本身就是 `immutable` 长缓存，
+   外壳 `/assets` 也由本插件补上 `immutable`。于是第二次打开只传 index 与真正变化的数据。
 
 退出时：只回滚**本次运行自己做过的事**——撤掉 7259 的路由、移除信任项；只有 tailscale
 本来就是关着、由 DSH 拉起来的情况下才 `tailscale down`。
@@ -184,7 +186,7 @@ cookie 种下后，直接访问干净地址 `https://<机器>.<tailnet>.ts.net:7
 | `readyTimeoutMs` | `8000` | 等 `tailscale up` 生效的预算。 |
 | `guiReadyTimeoutMs` | `25000` | 启动桌面客户端后等 backend 就绪的预算。 |
 | `stateFile` | `$DSH_HOME/tailscale-remote.json` | 状态文件位置。 |
-| `lite` | `true` | **精简模式**（默认开）：手机那个页面只带基础插件（首屏插件从约 5.3 MB gzip 降到约 1.1 MB）。**桌面端不受影响**。这是**硬开关**：`false` = 这台实例永远不裁页面，那个切换按钮也不出现。开着的时候，**远程端每次连上来都是精简页**，只有按了按钮的那一次才发完整页（选中不保留，见下文）。 |
+| `lite` | `true` | **精简模式**（默认开）：手机那个页面只带基础插件（首屏插件从约 5.3 MB gzip 降到约 1.1 MB）。**桌面端不受影响**。这是**硬开关**：`false` = 这台实例永远不裁页面，那个切换按钮也不出现。开着的时候**远程端默认精简**，用户切到完整的选择会**记住**（写状态文件的 `liteMode`，跨重启保留）。 |
 | `liteSeeds` | 内置白名单 | 精简模式保留哪些插件（闭包种子）。只在 DSH 升级改包名、你想自己补几个包时才需要。 |
 | `liteHide` | 内置列表 | 精简页面上要藏掉的界面锚点（CSS 选择器）。默认藏掉右侧栏与轨迹页签。**设置入口永远不藏**（手机上进设置页只有那一个地方）。 |
 | `websocketCompression` | `true` | 给 DSH 那条 WebSocket（`/api/remote.mux`，会话历史走它）开 `permessage-deflate`。**惰性**挂钩：启动期零开销，第一次握手时才 patch。 |
@@ -219,16 +221,34 @@ DSH 的 Web 首屏会把插件图里**每一个**客户端包 preload 下来，�
 与 DSH 自己的图标同规格）。**它在两种页面上都在**（精简页上写「切至完整模式」、完整页上写
 「切至精简模式」），点一下就刷成另一版。
 
-规则只有一条，而且**默认站在精简那一边**：
+规则很简单，而且**默认站在精简那一边**：
 
-- 远程端**每次连上来都是精简页**。没有「上次选了完整」这种记忆 —— 选择既不写状态文件、
-  也不写 localStorage，连宿主内存里也只活 20 秒。
-- 按「切至完整模式」只让**那一次**加载变成完整页（宿主开一个 20 秒的一次性授权窗口，
-  窗口内渲染的 index 才不裁）。过一会儿再刷新、关掉页面重连、换个设备连 —— 都是精简页。
-- 按「切至精简模式」会**立刻**撤销那个窗口，所以刚切过去马上想切回来不会「点了没反应」。
+- 远程端**默认精简**。点「切至完整模式」后刷成完整页，**这个选择会被记住**（写进
+  `~/.dsh/tailscale-remote.json` 的 `liteMode` 字段，跨重启保留）；再点「切至精简模式」
+  就切回并记住。
+- 之所以敢记忆：插件包与外壳 `/assets` 都是 `immutable` 长缓存（见下面「缓存」一节），
+  完整页第一次大、之后同样走缓存，不会再「每次掉进 5 MB 页面」。
+- 记忆是**全局一份**（所有远程设备共用），因为 `tapIndex` 拿不到 request，没法按设备区分。
 - **桌面窗口里根本没有这个图标**（连插槽都不注册）。
 - 设置图标本身**始终保留**：`sidebar.settings` 是 single 插槽、由 `ui-settings` 注册在
   侧边栏底部，是手机上进设置页的唯一入口，藏了就没法改模型/账号/插件了。
+
+### 缓存：第二次打开只传「改动」
+
+手机慢的一大来源是**每次都把同样的静态资源重下一遍**。本插件从两个层面让它们「存在手机上、
+没变就不传」：
+
+- **插件包**（`/plugins/??…` 以及本插件的 `/remote-lite-plugins/??…`）本来就带
+  `cache-control: public, max-age=31536000, immutable`，URL 里带按文件时间戳算出的 `rev`。
+  文件没变 `rev` 就不变，浏览器直接吃缓存 —— 第二次起连请求都不发。
+- **外壳 `/assets`**（DSH 自己的 shell + vendor）默认是 `no-cache` + 弱 ETag：每次刷新都要
+  逐个 304 往返（tailnet / DERP 的 RTT 很高），缓存被清时还要重下约 459 KB。这些文件名是
+  Vite 内容哈希（`index-DhwETCdw.js`），本插件在 `webserver/request` waterfall 上把它们改写成
+  `immutable`（**只改响应头，不重发字节**），于是也不再重下/重验。只对**本实例的 tailnet
+  authority** 生效，本地 / 桌面端完全不受影响。
+
+结果是：手机第二次打开只传 index（几 KB）+ 真正变化的 `/api` 数据与 WebSocket 事件，静态资源
+全部命中缓存。这也是「精简 / 完整模式可以记忆」的前提。
 
 > 为什么不能简单地「把不要的包从图里删掉就算完」：`exports.inject` 是**服务级**
 > 门禁。像 `ui-sidebar-right` 提供的 `sidebarRight` 被 `ui-chat` 硬依赖，删了它
@@ -423,9 +443,9 @@ Trusted Publisher **只能绑到 registry 上已存在的包**，所以**首次�
 
 | 端点 | 作用 |
 | --- | --- |
-| `GET /api/dsh-tailscale-remote/state` | 当前阶段、手机链接、能否换密钥、换密钥会不会踢设备、精简模式是否可用、现在这一版会不会被裁（`lite`）、完整页授权窗口还开着没有（`liteFullGranted`）。不缓存。 |
+| `GET /api/dsh-tailscale-remote/state` | 当前阶段、手机链接、能否换密钥、换密钥会不会踢设备、精简模式是否可用、现在这一版会不会被裁（`lite`）、持久的页面模式选择（`liteMode: 'lite' \| 'full'`）。不缓存。 |
 | `POST /api/dsh-tailscale-remote/rotate` | 换一把新登录密钥，并（默认）吊销所有已登录的会话；给发起方补发一张新 cookie。 |
-| `POST /api/dsh-tailscale-remote/lite` | 切一次页面版本（`{ enabled: true|false }`）。`enabled=false` 开一个 **20 秒的一次性完整页授权窗口**，`enabled=true` 立刻撤销。**不写盘、不记住选择**：远程端下次连上来还是精简页。只有真的有 Web 渲染路径时才可用。 |
+| `POST /api/dsh-tailscale-remote/lite` | 切换并**记住**页面版本（`{ enabled: true|false }`）。`enabled=false` → 完整（`liteMode='full'`），`enabled=true` → 精简（`liteMode='lite'`），写进状态文件、跨重启保留，默认精简。只有真的有 Web 渲染路径时才可用。 |
 | `GET /remote/<密钥>` | 登录入口：302 到根路径并种下会话 cookie。挂在 `webserver/request` 上，不需要任何既有凭证。 |
 
 精简模式的合并请求走插件自己的前缀路由 `/remote-lite-plugins/...`，**不是** `/plugins` ——

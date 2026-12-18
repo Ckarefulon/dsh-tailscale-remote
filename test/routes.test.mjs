@@ -9,7 +9,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { internals } from '../index.js'
-import { LITE_SEEDS } from '../lite.js'
+import { IMMUTABLE_CACHE, LITE_SEEDS, isHashedShellAsset } from '../lite.js'
 
 const {
   statePayload,
@@ -24,7 +24,6 @@ const {
   LITE_PATH,
   NOTIFY_FEED_PATH,
   NOTIFY_PATH,
-  FULL_PAGE_GRANT_MS,
 } = internals
 
 // 与生产默认值一致：换密钥同时吊销会话。测试若不打开它，就会把新增的那条路径
@@ -706,7 +705,7 @@ test('控制器：开关关掉时 tapIndex 原样返回（一个字节都不改�
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = freshRuntime({})
   const controller = createLiteController(scope, LITE_CONFIG, runtime)
-  controller.grantFull()
+  controller.setMode('full')
 
   const html = SAMPLE_INDEX
   assert.equal(scope.store.webServer.taps[0](html), html)
@@ -744,30 +743,26 @@ test('控制器：config.lite=false 时永不精简（配置默认关掉了）',
   assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
 })
 
-test('控制器：完整页只来自一次性授权窗口 —— 默认永远精简，窗口过后自动回到精简', () => {
+test('控制器：默认精简，切到完整后真的发完整页，再切回精简（选择由 runtime 记住）', () => {
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = freshRuntime({})
   const controller = createLiteController(scope, LITE_CONFIG, runtime)
 
-  // 默认就是精简（没有任何「上次的选择」这种东西）。
-  assert.equal(controller.liteEnabled(), true, '没有授权窗口时必须发精简页')
+  // 默认就是精简。
+  assert.equal(controller.mode(), 'lite')
+  assert.equal(controller.liteEnabled(), true)
   assert.notEqual(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
 
-  // 按了「切至完整模式」：窗口内发完整页，一个字节都不改。
-  controller.grantFull()
-  assert.equal(controller.fullGranted(), true)
+  // 切到完整：发完整页，一个字节都不改。
+  controller.setMode('full')
+  assert.equal(controller.mode(), 'full')
   assert.equal(controller.liteEnabled(), false)
   assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
 
-  // 按了「切至精简模式」：立刻撤销，不等窗口自然过期（否则刚切过去再切回来会「点了没反应」）。
-  controller.revokeFull()
-  assert.equal(controller.fullGranted(), false)
+  // 切回精简。
+  controller.setMode('lite')
+  assert.equal(controller.mode(), 'lite')
   assert.notEqual(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
-
-  // 窗口自然过期 —— 这就是「不保留上次选择」：连下一次都不用，时间一到就回精简。
-  runtime.fullUntil = Date.now() - 1
-  assert.equal(controller.fullGranted(), false)
-  assert.equal(controller.liteEnabled(), true)
 })
 
 test('控制器：config.lite=false 是硬开关，谁也没法让它发精简页', () => {
@@ -775,10 +770,68 @@ test('控制器：config.lite=false 是硬开关，谁也没法让它发精简�
   const runtime = freshRuntime({})
   const controller = createLiteController(scope, { ...CONFIG, lite: false }, runtime)
   assert.equal(controller.liteEnabled(), false)
-  // 反过来一样：配置关了，就算有人塞了授权窗口也还是完整页（本来就是完整页）。
-  controller.grantFull()
+  // 反过来一样：配置关了，就算有人把 runtime 设成 full 也还是完整页（本来就是完整页）。
+  controller.setMode('full')
   assert.equal(controller.liteEnabled(), false)
   assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
+})
+
+test('外壳缓存：内容哈希的 /assets 判定（只认 Vite 那种带哈希的文件名）', () => {
+  assert.equal(isHashedShellAsset('/assets/index-DhwETCdw.js'), true)
+  assert.equal(isHashedShellAsset('/assets/index-B-Ft6Qw2.css'), true)
+  assert.equal(isHashedShellAsset('/assets/fonts/KaTeX_Main-Regular-c884086c25ce.woff2'), true)
+  // 固定名字 / 不在 /assets 下 / 有 .. 的一律不加 immutable。
+  assert.equal(isHashedShellAsset('/assets/logo.svg'), false)
+  assert.equal(isHashedShellAsset('/favicon.svg'), false)
+  assert.equal(isHashedShellAsset('/assets/'), false)
+  assert.equal(isHashedShellAsset('/assets/../x-hash.js'), false)
+  assert.equal(isHashedShellAsset('/plugins/@a/b/client.js'), false)
+  assert.equal(isHashedShellAsset(undefined), false)
+})
+
+test('外壳缓存：只对本实例 tailnet authority 的哈希 /assets 加 immutable，其它原样放行', async () => {
+  const scope = liteScope({ graph: SAMPLE_GRAPH })
+  const runtime = readyRuntime(scope) // runtime.state.authority = 'host.ts.net:7259'
+  const controller = createLiteController(scope, LITE_CONFIG, runtime)
+  assert.ok(controller !== undefined)
+
+  // createLiteController 在 webserver/request 上挂了唯一一个缓存监听器。
+  const listener = scope.requestListeners.find((fn) => typeof fn === 'function')
+  assert.ok(listener !== undefined, '必须挂上 webserver/request 监听器')
+
+  // 模拟一次请求：监听器跑完后，frontend-static 会调用 writeHead(200, {cache-control:'no-cache'})。
+  const drive = async (method, url, host) => {
+    const seen = []
+    let nexted = false
+    const response = {
+      headersSent: false,
+      setHeader: (key, value) => seen.push({ set: key, value }),
+      writeHead: function writeHead(code, headers) {
+        this.headersSent = true
+        seen.push({ code, headers })
+      },
+    }
+    await listener({ method, url, headers: { host } }, response, async () => {
+      nexted = true
+    })
+    // 请求放行后，DSH 自己的静态回退写响应头。
+    response.writeHead(200, { 'cache-control': 'no-cache', etag: 'W/"x"' })
+    return { seen, nexted, final: seen.at(-1)?.headers }
+  }
+
+  const hit = await drive('GET', '/assets/index-DhwETCdw.js', 'host.ts.net:7259')
+  assert.equal(hit.nexted, true, '必须放行给 DSH 自己的处理器')
+  assert.equal(hit.final['cache-control'], IMMUTABLE_CACHE, '哈希资源要改成 immutable')
+
+  // 换成本地地址（桌面 / 本机调试）→ 不动。
+  const local = await drive('GET', '/assets/index-DhwETCdw.js', '127.0.0.1:49213')
+  assert.equal(local.final['cache-control'], 'no-cache')
+
+  // 非哈希资源 / 非 /assets → 不动。
+  const noHash = await drive('GET', '/assets/logo.svg', 'host.ts.net:7259')
+  assert.equal(noHash.final['cache-control'], 'no-cache')
+  const plugin = await drive('GET', '/plugins/@a/b/client.js', 'host.ts.net:7259')
+  assert.equal(plugin.final['cache-control'], 'no-cache')
 })
 
 test('精简合并请求：送出的脚本体去掉了 sourceMappingURL，且带上不可变缓存头', async () => {
@@ -927,38 +980,37 @@ test('精简合并请求：非本路由 / 别的 rev / 非 GET 都拒绝', async
   assert.equal(await call('POST', '/remote-lite-plugins/??@x/client.js&rev=stale'), 405)
 })
 
-test('精简开关端点：一次性授权窗口、绝不写盘、以及缺 enabled 时的 400', async () => {
+test('精简开关端点：切换并记住精简/完整（写盘），缺 enabled 时 400', async () => {
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = readyRuntime(scope)
+  runtime.state = { ...runtime.state, liteMode: 'lite' }
   runtime.liteController = createLiteController(scope, LITE_CONFIG, runtime)
   registerAdminRoutes(scope, LITE_CONFIG, runtime, MEMORY_DEPS)
   const route = routeFor(scope, LITE_PATH)
 
-  // 缺 enabled → 400，且不能改动任何状态。
+  // 缺 enabled → 400，且不能改动任何状态、不能写盘。
   const bad = await route.fetch({ json: async () => ({}) })
   assert.equal(bad.status, 400)
-  assert.equal(runtime.fullUntil, 0)
+  assert.equal(runtime.liteMode, 'lite')
+  assert.equal(scope.store.__persisted, undefined)
 
-  // 「切至完整模式」→ 只开一个 20 秒的授权窗口（页面立刻发完整页），**不写盘**。
+  // 「切至完整模式」→ 记成 full 并写盘（持久化）。
   const off = await route.fetch({ json: async () => ({ enabled: false }) })
   assert.equal(off.status, 200)
   const offBody = await off.json()
   assert.equal(offBody.ok, true)
-  assert.equal(offBody.lite, false, '窗口内宿主会发完整页')
-  assert.equal(offBody.fullGranted, true)
-  const window = runtime.fullUntil - Date.now()
-  assert.ok(window > 0 && window <= FULL_PAGE_GRANT_MS, `窗口长度必须落在 (0, ${FULL_PAGE_GRANT_MS}] 里，实际 ${window}`)
-  // 用户的要求就是「不保留上次选择」：这条路径**一个字节**都不该落地。
-  // （早先它写过状态文件，还因此把用户的持久登录密钥覆盖过一次。）
-  assert.equal(scope.store.__persisted, undefined, '切换精简模式绝不能写盘')
+  assert.equal(offBody.lite, false, '完整模式：宿主会发完整页')
+  assert.equal(offBody.liteMode, 'full')
+  assert.equal(offBody.persisted, true)
+  assert.equal(runtime.liteMode, 'full')
+  assert.equal(scope.store.__persisted.at(-1).liteMode, 'full', '必须把选择写进状态文件')
 
-  // 「切至精简模式」→ 立刻撤销窗口，刷新即回精简。
+  // 「切至精简模式」→ 记成 lite 并写盘。
   const on = await route.fetch({ json: async () => ({ enabled: true }) })
   const onBody = await on.json()
   assert.equal(onBody.lite, true)
-  assert.equal(onBody.fullGranted, false)
-  assert.equal(runtime.fullUntil, 0)
-  assert.equal(scope.store.__persisted, undefined)
+  assert.equal(onBody.liteMode, 'lite')
+  assert.equal(scope.store.__persisted.at(-1).liteMode, 'lite')
 })
 
 test('精简开关端点：控制器缺席时明确拒绝（这台 DSH 没有 Web 渲染路径）', async () => {
@@ -979,27 +1031,26 @@ test('精简开关端点：config.lite=false 时拒绝（硬开关不能靠按�
 
   const response = await routeFor(scope, LITE_PATH).fetch({ json: async () => ({ enabled: false }) })
   assert.equal(response.status, 409)
-  assert.equal(runtime.fullUntil, 0, '拒绝时不能偷偷开窗口')
+  assert.equal(runtime.liteMode, 'lite', '拒绝时不能改模式')
 })
 
-test('状态端点如实报告精简模式：默认精简、窗口内完整、没有「上次的选择」这个字段', async () => {
+test('状态端点如实报告精简模式：默认精简、切到完整后 full、带 liteMode', async () => {
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = readyRuntime(scope)
   runtime.liteController = createLiteController(scope, LITE_CONFIG, runtime)
   registerAdminRoutes(scope, LITE_CONFIG, runtime, MEMORY_DEPS)
 
   const before = await (await routeFor(scope, STATE_PATH).fetch()).json()
-  assert.equal(before.lite, true, '默认永远是精简页')
+  assert.equal(before.lite, true, '默认精简页')
   assert.equal(before.liteAvailable, true)
-  assert.equal(before.liteFullGranted, false)
-  assert.equal('liteChoice' in before, false, '「用户上次选了什么」这个概念必须彻底消失')
+  assert.equal(before.liteMode, 'lite')
 
-  // 按了切至完整模式之后，状态端点如实报告那个窗口还开着。
-  runtime.liteController.grantFull()
+  // 切到完整之后，状态端点如实报告 full。
+  runtime.liteController.setMode('full')
   const granted = await (await routeFor(scope, STATE_PATH).fetch()).json()
   assert.equal(granted.lite, false)
-  assert.equal(granted.liteFullGranted, true)
-  runtime.liteController.revokeFull()
+  assert.equal(granted.liteMode, 'full')
+  runtime.liteController.setMode('lite')
 
   // 真的渲染一次，liteCount 才有值。
   scope.store.webServer.taps[0](SAMPLE_INDEX)

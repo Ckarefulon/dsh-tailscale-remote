@@ -195,6 +195,26 @@ test('setup 在 connection 上 push 信任项，并把端口读成目标', async
   assert.equal(deps.persisted[0].url, 'https://host.ts.net:7259/?token=abc', '落盘的应是带令牌的首次登录链接')
 })
 
+test('setup 读回并落盘精简/完整模式（liteMode 跨重启保留）', async () => {
+  const deps = fakeDeps({ loadState: async () => ({ liteMode: 'full' }) })
+  const scope = fakeScope()
+  const undo = { trustedHost: undefined, createdRoute: false, startedTailscale: false, binary: undefined }
+
+  await setup(scope, { ...CONFIG, lite: true, notify: false }, undo, deps)
+
+  assert.equal(deps.persisted.at(-1).liteMode, 'full', '用户的选择要写进状态文件')
+})
+
+test('setup 没有历史时默认精简（liteMode=lite 落盘）', async () => {
+  const deps = fakeDeps()
+  const scope = fakeScope()
+  const undo = { trustedHost: undefined, createdRoute: false, startedTailscale: false, binary: undefined }
+
+  await setup(scope, { ...CONFIG, lite: true, notify: false }, undo, deps)
+
+  assert.equal(deps.persisted.at(-1).liteMode, 'lite')
+})
+
 test('已有精确匹配的路由：不重复建，但认领下来以便退出时撤掉（崩溃恢复）', async () => {
   const deps = fakeDeps({
     readServeStatus: async () => ({

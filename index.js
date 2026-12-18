@@ -40,12 +40,14 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import {
+  IMMUTABLE_CACHE,
   LITE_HIDE,
   LITE_ROUTE,
   NOTIFY_CLIENT_MARKER,
   composeComboBody,
   composeLiteGraph,
   encodeComboBody,
+  isHashedShellAsset,
   matchLiteRequest,
   rewriteIndex,
   stripClientSuffix,
@@ -140,8 +142,9 @@ function normalizeConfig(raw) {
     // 首屏从约 5.3 MB gzip 降到约 1.3 MB。**桌面版不受影响**（它不经过这条路，见 lite.js 顶部）。
     //
     // 这是**硬开关**：false = 这台实例永远不裁页面，那个切换按钮也不出现。
-    // 开着的时候，远程端**每次连上来都是精简页**，只有用户按了「切至完整模式」之后的
-    // 一小段窗口里才发完整页（见 FULL_PAGE_GRANT_MS）—— 没有「记住上次选择」这回事。
+    // 开着的时候，远程端默认发精简页；用户切到完整模式的选择会**记住**（写状态文件的
+    // `liteMode`，跨重启保留）。之所以敢记忆：插件包与外壳 `/assets` 都是 immutable
+    // 长缓存，完整页第二次起几乎不传字节。
     lite: source.lite !== false,
     // 精简模式的种子包（不填就用 lite.js 里那份默认白名单）。
     // 只在「DSH 升级后默认白名单失配、又想自己补几个包」时才需要。
@@ -625,25 +628,19 @@ const ROTATE_PATH = '/api/dsh-tailscale-remote/rotate'
 const LITE_PATH = '/api/dsh-tailscale-remote/lite'
 
 /**
- * 「切至完整模式」的授权窗口（毫秒）。
+ * 精简 / 完整模式：**持久的选择**（写进状态文件的 `liteMode` 字段）。
  *
- * ## 为什么是「窗口」而不是一个持久的选择
+ * 早期版本是「每次连上来都精简、按按钮只让下一次完整、绝不记住」（一次性授权窗口）。
+ * 那条规则已经不再适用 —— 现在默认 `lite`，用户点成 `full` 后跨重启保留。
  *
- * 用户的规则是一句话：**远程端每次连上来都是精简模式，只有按了那个按钮才会是完整模式，
- * 而且这个选择不保留。** 于是不能有「上次选了完整」这种东西 —— 它既不能写盘（跨重启
- * 保留），也不该跨设备/跨页面保留。
+ * **为什么现在可以记忆**：插件包早已是 `immutable` 长缓存，外壳 `/assets` 也由本插件补上
+ * `immutable`（见 `createLiteController` 里的 shell asset caching）。所以选「完整」之后
+ * 第二次起几乎不再传字节，不再有「每次掉进 5 MB 页面」的代价。
  *
- * 但「按按钮 → 完整」这条链路本身要跨过一次页面加载：按钮只能改宿主状态，然后刷新；
- * 真正决定发哪一版页面的是**刷新之后**那次 index 渲染。所以宿主需要一个「刚刚有人按过
- * 切至完整模式」的短期授权，让紧随其后的那次渲染发完整页。窗口而不是「消费一次」，是
- * 因为手机浏览器可能对 `/` 发两次请求（预取、重试、企业代理），一次性授权被前一次吃掉
- * 就会表现成「按钮点了没反应」。窗口过后自动回到精简，**没有任何东西被记住**。
- *
- * 20 秒足够覆盖一次慢速移动网络的刷新，又短到「关掉页面过一会儿再连」必然回到精简。
- * 反过来按「切至精简模式」时会**立刻清掉**这个窗口，所以刚切到完整又马上想切回来时不会
- * 被还在窗口里的授权挡住。
+ * **为什么只能「全局一份」而不是按设备**：`webServer.tapIndex(transform)` 的签名是
+ * `(html) => string`，拿不到 request，无法按 cookie 决定这一版发什么。按设备需要自己
+ * shadow 一条 `/` 路由接管 index 渲染（复刻鉴权 + 静态回退），风险高，暂不做。
  */
-const FULL_PAGE_GRANT_MS = 20_000
 
 /**
  * 惰性版：启动期**什么都不做**，只在手机的 WebSocket 真的开始握手时才付出代价。
@@ -807,6 +804,36 @@ function installWebSocketCompression(scope, config) {
  *    白名单里，闭包也不会带上它（没有任何保留包 inject 它）。已实测：精简集里没有第二个
  *    会触发图同步的包。
  */
+/**
+ * 给一次响应套上「不可变缓存」头（只改 `cache-control`，其它原样）。
+ *
+ * 为什么要改 `writeHead` 的 headers 参数而不是 `setHeader`：Node 的
+ * `writeHead(status, headers)` 里 headers 会**覆盖**之前 `setHeader` 设的同名头；而
+ * `frontend-static` 正是把 `cache-control: no-cache` 塞进 writeHead 的 headers 里。
+ * 所以必须改那个对象本身。同时处理 `writeHead(code)` / `writeHead(code, msg)` 的形态。
+ * @param response - node:http 的 ServerResponse。
+ */
+function markImmutable(response) {
+  const original = response.writeHead
+  response.writeHead = function writeHeadImmutable(statusCode, ...rest) {
+    try {
+      const at = rest.findIndex((value) => value !== null && typeof value === 'object')
+      if (at === -1) {
+        if (!this.headersSent) this.setHeader('cache-control', IMMUTABLE_CACHE)
+      } else {
+        const headers = rest[at]
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === 'cache-control') delete headers[key]
+        }
+        headers['cache-control'] = IMMUTABLE_CACHE
+      }
+    } catch {
+      /* 头改不了就保持原样：不缓存顶多慢一点，绝不能因为这里抛错把请求弄坏 */
+    }
+    return original.apply(this, [statusCode, ...rest])
+  }
+}
+
 function createLiteController(scope, config, runtime) {
   const webServer = scope.get('webServer', false)
   const clientModules = scope.get('clientModules', false)
@@ -1092,6 +1119,40 @@ function createLiteController(scope, config, runtime) {
     'tailscale-remote: lite bundle route',
   )
 
+  // 外壳静态资源的**不可变缓存**。
+  //
+  // 现状（实测 DSH 0.3.x）：`/assets` 的非 index 文件由 frontend-static 以
+  // `cache-control: no-cache` + 弱 ETag 发出 —— 每次刷新都要逐个 304 往返（tailnet /
+  // DERP 的 RTT 很高），缓存被清时还会重下 459 KB 的 shell 脚本。文件名是 Vite 内容哈希，
+  // 所以可以安全地改成 `immutable`：内容一变名字就变，永远不会拿到旧字节。
+  //
+  // 做法：在 `webserver/request` waterfall（路由与准入之前）给这一条请求的
+  // `res.writeHead` 套一层，只改 `/assets/<name>-<hash>.<ext>` 这类内容哈希路径。
+  // 不自己发文件、不解析 dist 路径 —— 只改响应头，字节仍然由 DSH 原样返回。
+  // 只对**本实例的 tailnet authority** 生效，localhost / 桌面端完全不受影响。
+  scope.effect(
+    () =>
+      scope.on('webserver/request', async (request, response, next) => {
+        try {
+          const authority = runtime.state?.authority
+          const host = request?.headers?.host
+          if (
+            typeof authority === 'string' &&
+            authority !== '' &&
+            host === authority &&
+            (request.method === 'GET' || request.method === 'HEAD')
+          ) {
+            const target = new URL(request.url ?? '/', 'http://dsh.invalid')
+            if (isHashedShellAsset(target.pathname)) markImmutable(response)
+          }
+        } catch {
+          /* 任何意外都不能挡住这条请求：不缓存顶多慢一点，绝不能 500 */
+        }
+        await next()
+      }),
+    'tailscale-remote: shell asset caching',
+  )
+
   /** 只记一次同类日志，别在每个 index 请求上刷屏。 */
   let lastWarn
   const warnLiteUnavailable = (reason) => {
@@ -1101,42 +1162,29 @@ function createLiteController(scope, config, runtime) {
   }
 
   /**
-   * 当前是否处在「刚按过切至完整模式」的授权窗口里。
-   *
-   * 只活在内存里：进程一重启就归零，从不写盘 —— 这正是「不保留上次选择」的落点。
-   * @returns 窗口是否仍然有效。
-   */
-  function fullGranted() {
-    const until = runtime.fullUntil
-    return typeof until === 'number' && Date.now() < until
-  }
-
-  /** 记下一段完整页授权窗口（用户按了「切至完整模式」）。 */
-  function grantFull() {
-    runtime.fullUntil = Date.now() + FULL_PAGE_GRANT_MS
-  }
-
-  /** 立刻撤销完整页授权（用户按了「切至精简模式」）。 */
-  function revokeFull() {
-    runtime.fullUntil = 0
-  }
-
-  /**
    * 这一版页面要不要裁。
    *
    * 两条，顺序不能反：
-   *  1. `config.lite` 是**硬开关** —— 关掉就意味着这台实例不做这件事，按钮也翻不过来
-   *     （否则那个配置项就是谎话）。
-   *  2. 在配置允许的前提下，**默认永远是精简**；只有「刚按过切至完整模式」的短窗口里
-   *     才发完整页。没有「上次的选择」这种状态 —— 见 `FULL_PAGE_GRANT_MS`。
+   *  1. `config.lite` 是**硬开关** —— 关掉就意味着这台实例不做这件事（按钮也翻不过来）。
+   *  2. 在允许的前提下看**持久选择**：`runtime.liteMode === 'full'` 才发完整页。
    * @returns 是否把页面裁小。
    */
   function liteEnabled() {
     if (!config.lite) return false
-    return !fullGranted()
+    return runtime.liteMode !== 'full'
   }
 
-  return { liteEnabled, fullGranted, grantFull, revokeFull, currentLite, serveLiteBundle }
+  /** 当前的持久页面模式：`'lite' | 'full'`。 */
+  function mode() {
+    return runtime.liteMode === 'full' ? 'full' : 'lite'
+  }
+
+  /** 记住用户的选择；持久化由调用方（lite 端点）负责。 */
+  function setMode(next) {
+    runtime.liteMode = next === 'full' ? 'full' : 'lite'
+  }
+
+  return { liteEnabled, mode, setMode, currentLite, serveLiteBundle }
 }
 
 /**
@@ -1279,12 +1327,11 @@ function statePayload(config, runtime) {
     httpsPort: state?.httpsPort ?? config.httpsPort,
     cookieMaxAgeDays: state?.cookieMaxAgeDays ?? config.cookieMaxAgeDays,
     updatedAt: state?.updatedAt ?? null,
-    // 精简模式状态。`lite` 说的是**这一版页面会不会被裁**（默认 true，只有在
-    // 「刚按过切至完整模式」的短窗口里才会是 false），`liteFullGranted` 说明那个窗口
-    // 是否仍然有效。这里没有「用户上次选了什么」—— 那种状态已经彻底去掉了。
+    // 精简模式状态。`lite` = 这一版页面会不会被裁（= 当前持久选择是否 lite）；
+    // `liteMode` 是持久选择本身（`'lite' | 'full'`，写进状态文件、跨重启保留）。
     lite: runtime.liteController === undefined ? null : runtime.liteController.liteEnabled(),
     liteAvailable: config.lite && runtime.liteController !== undefined,
-    liteFullGranted: runtime.liteController === undefined ? null : runtime.liteController.fullGranted(),
+    liteMode: runtime.liteController === undefined ? null : runtime.liteController.mode(),
     liteDefault: config.lite,
     liteCount: runtime.lite?.ids?.length ?? null,
     litePreloadRemoved: runtime.lite?.removed ?? null,
@@ -1803,16 +1850,13 @@ function registerAdminRoutes(scope, config, runtime, deps = REAL_DEPS) {
     'tailscale-remote: rotate route',
   )
 
-  // 切换精简模式。
+  // 切换精简 / 完整模式（**持久的选择**）。
   //
-  // 语义刻意做成「一次性授权」，**不写盘、不记住**：
-  //   - `{ enabled: false }`（切至完整模式）→ 开一个 `FULL_PAGE_GRANT_MS` 的窗口，
-  //     紧接其后的那次 index 渲染发完整页；窗口过后自动回到精简。
-  //   - `{ enabled: true }`（切至精简模式）→ 立刻清掉窗口，刷新即回精简。
+  //   - `{ enabled: false }`（切至完整模式）→ `liteMode = 'full'`，写状态文件；
+  //   - `{ enabled: true }`（切至精简模式）→ `liteMode = 'lite'`，写状态文件。
   //
-  // 为什么不是「存用户的选择」：用户明确要求远程端**每次连上来都是精简模式**，
-  // 只有按按钮触发的那一次才是完整模式。持久的选择会让他某天在手机上点了一下完整，
-  // 之后每次连都掉进 5 MB 的页面里，而且没有任何提示。
+  // 默认 `lite`，选择跨重启保留。之所以敢记忆：插件包与外壳 `/assets` 都是 immutable
+  // 长缓存，选完整之后第二次起几乎不传字节（见顶部那段说明）。
   //
   // 为什么必须走服务端而不是客户端记一个标记：这个开关决定的是**宿主下一次渲染
   // index 时发哪一版页面**，只有宿主知道。
@@ -1836,9 +1880,16 @@ function registerAdminRoutes(scope, config, runtime, deps = REAL_DEPS) {
             if (!config.lite) {
               return json({ ok: false, error: '配置里 lite=false，这台实例不发精简页面' }, 409)
             }
-            if (enabled) controller.revokeFull()
-            else controller.grantFull()
-            return json({ ok: true, lite: controller.liteEnabled(), fullGranted: controller.fullGranted() })
+            const mode = enabled ? 'lite' : 'full'
+            controller.setMode(mode)
+            let persisted = false
+            if (runtime.state !== undefined && typeof deps.persistState === 'function') {
+              const next = { ...runtime.state, liteMode: mode, updatedAt: new Date().toISOString() }
+              await deps.persistState(scope, next)
+              runtime.state = next
+              persisted = true
+            }
+            return json({ ok: true, lite: controller.liteEnabled(), liteMode: mode, persisted })
           } catch (error) {
             return json({ ok: false, error: String(error?.message ?? error) }, 409)
           }
@@ -2025,12 +2076,12 @@ function freshRuntime(undo) {
      */
     sessions: new Map(),
     /**
-     * 「切至完整模式」授权窗口的截止时间（毫秒时间戳）。0 / 缺席 = 没有授权。
+     * 精简 / 完整模式的**持久选择**：`'lite' | 'full'`。
      *
-     * **只在内存里**：进程重启即归零，从不写盘。用户要求远程端每次连上来都是精简
-     * 模式，所以这里刻意没有任何「上次的选择」。见 `FULL_PAGE_GRANT_MS`。
+     * 初值 `'lite'`（安全默认）；`setup` 起来后从状态文件的 `liteMode` 字段读回。
+     * `config.lite === false` 时它不起作用（硬开关，永远不裁）。
      */
-    fullUntil: 0,
+    liteMode: 'lite',
     /** 最近一次改写 index 的结果 `{ ids, removed, preloads }`；只用于状态端点观察。 */
     lite: undefined,
     /** `createLiteController` 的产物；桌面端没有 webServer/clientModules 时为 undefined。 */
@@ -2163,18 +2214,19 @@ async function setup(scope, config, undo, deps = REAL_DEPS, runtime = freshRunti
   runtime.undo = undo
   runtime.phase = 'starting'
   runtime.error = undefined
-  // 精简模式没有「读回上次的选择」这一步：远程端默认永远是精简页，
-  // 只有用户按了那个按钮之后的 20 秒窗口里才发完整页（见 FULL_PAGE_GRANT_MS）。
-  // 状态文件里遗留的 `lite` 字段因此不再被读、也不再被写。
-  //
-  // 状态通知**要**读回上次的选择（那个开关是持久的）：它记在状态文件的 `notify`
-  // 字段里，和登录密钥同一个文件。读不到（第一次跑、文件坏了）就用 config 的默认值。
-  if (config.notify && typeof deps.loadState === 'function') {
+  // 两个**持久选择**都记在同一个状态文件里，启动时读回：
+  //   - `liteMode`（'lite' | 'full'）：只在 config.lite 允许时认（配置硬关掉时不裁）；
+  //   - `notify`：只在 config.notify 允许时认（配置硬关掉时不通知）。
+  // 读不到（第一次跑 / 文件坏了）就用默认值：精简 + 通知开着。
+  if ((config.lite || config.notify) && typeof deps.loadState === 'function') {
     try {
       const previous = await deps.loadState(scope, config)
-      if (typeof previous?.notify === 'boolean') runtime.notifyEnabled = previous.notify
+      if (config.lite && (previous?.liteMode === 'lite' || previous?.liteMode === 'full')) {
+        runtime.liteMode = previous.liteMode
+      }
+      if (config.notify && typeof previous?.notify === 'boolean') runtime.notifyEnabled = previous.notify
     } catch {
-      /* 读不回来就用默认值：开着 */
+      /* 读不回来就用默认值 */
     }
   }
 
@@ -2340,8 +2392,9 @@ async function setup(scope, config, undo, deps = REAL_DEPS, runtime = freshRunti
     httpsPort: config.httpsPort,
     target,
     cookieMaxAgeDays: config.cookieMaxAgeDays,
-    // 注意这里**没有** `lite` 字段：精简模式不再是「用户的选择」，不再需要跨重启记住。
-    // 状态通知不同 —— 它就是一个用户选择，所以写在这里，下次启动读回来。
+    // 两个持久选择都写进状态文件，下次启动读回来：精简/完整模式 + 状态通知开关。
+    // `config.lite === false` 时不写 `liteMode`（硬开关，记它没有意义）。
+    liteMode: config.lite ? runtime.liteMode : undefined,
     notify: runtime.notifyEnabled,
     updatedAt: new Date().toISOString(),
     stateFile: config.stateFile,
@@ -2474,7 +2527,7 @@ export const internals = {
   STATE_PATH,
   ROTATE_PATH,
   LITE_PATH,
-  FULL_PAGE_GRANT_MS,
+  markImmutable,
   AUTH_RECORD_KEY,
   NOTIFY_FEED_PATH,
   NOTIFY_PATH,
