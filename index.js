@@ -71,6 +71,7 @@ import {
   parseAnnouncement,
   wrapServerWebSocket,
 } from './delta.js'
+import { createRpcStore, injectRpcClient, installRpcResponse, isRpcCachePath, rpcClientSource } from './rpc-cache.js'
 
 /** 稳定插件名。 */
 export const name = 'dsh-tailscale-remote'
@@ -1389,9 +1390,12 @@ function createLiteController(scope, config, runtime) {
         const injected = injectFirmwareClient(dropped.html, firmwareClientSource())
         if (injected.changed) {
           runtime.firmware = { removedLoads: dropped.removed }
-          // 出站做差的客户端半边：给 __DSH_TRANSPORT__.createWebSocket 包一层（必须早于任何模块执行）。
-          // 它只影响远端的 WebSocket 传输层；宿主取数/算投影/事件流一个字节都不动。
-          const withDelta = injectDeltaClient(injected.html, deltaClientSource())
+          // 只读 RPC 条件缓存/值级差分的客户端半边：先于 delta 脚本执行，把 fetch 包装挂到全局。
+          const withRpc = injectRpcClient(injected.html, rpcClientSource())
+          // 出站做差的客户端半边：给 __DSH_TRANSPORT__.createWebSocket / fetch 包一层（必须早于任何模块执行）。
+          // 它只影响远端的 WebSocket/HTTP 传输层；宿主取数/算投影/事件流一个字节都不动。
+          const deltaBase = withRpc.changed ? withRpc.html : injected.html
+          const withDelta = injectDeltaClient(deltaBase, deltaClientSource())
           return withDelta.changed ? withDelta.html : injected.html
         }
         return out
@@ -1444,6 +1448,8 @@ function createLiteController(scope, config, runtime) {
   // 同一处还给远端响应装上投递优化（见 delivery.js）：index 走强 ETag + 条件请求，
   // 文本类响应在客户端接受 br 时改用 brotli q5；本地 / 桌面端不经过这条路。
   const deliveryCache = new Map()
+  // 只读 RPC 的条件缓存/值级差分（宿主侧内存 LRU；进程退出即空）。
+  const rpcStore = createRpcStore()
   scope.effect(
     () =>
       scope.on('webserver/request', async (request, response, next) => {
@@ -1466,6 +1472,12 @@ function createLiteController(scope, config, runtime) {
               index: isIndexPath(target.pathname),
               compressCache: deliveryCache,
             })
+          } else if (sameHost && request.method === 'POST') {
+            const target = new URL(request.url ?? '/', 'http://dsh.invalid')
+            // 只对白名单里的纯读 RPC 生效；写操作一律不碰。
+            if (isRpcCachePath(target.pathname)) {
+              installRpcResponse(request, response, { pathname: target.pathname, store: rpcStore })
+            }
           }
         } catch {
           /* 任何意外都不能挡住这条请求：不缓存顶多慢一点，绝不能 500 */

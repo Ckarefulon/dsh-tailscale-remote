@@ -1111,6 +1111,14 @@ function deltaClientMain(C) {
           transport.createWebSocket = connect
         } catch (_e) {}
       }
+      // 只读 RPC 条件缓存/值级差分的客户端包装（rpc-cache.js 内联脚本先执行，把包装挂在全局）。
+      // connection 插件用 `transport?.fetch ?? 全局fetch` 发 RPC，所以要让 transport 上也带同一份包装。
+      const rpcFetch = g.__DSH_TAILSCALE_REMOTE_RPC_FETCH__
+      if (typeof transport.fetch !== 'function' && typeof rpcFetch === 'function') {
+        try {
+          transport.fetch = rpcFetch
+        } catch (_e) {}
+      }
     }
     return transport
   }

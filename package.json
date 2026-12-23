@@ -49,6 +49,7 @@
     "firmware.js",
     "delivery.js",
     "delta.js",
+    "rpc-cache.js",
     "client/client.js",
     "cordis.patch.yml",
     "README.md",
@@ -56,7 +57,7 @@
     "locale/*.json"
   ],
   "scripts": {
-    "test": "node --test test/classify.test.mjs test/teardown.test.mjs test/routes.test.mjs test/client.test.mjs test/lite.test.mjs test/notify.test.mjs test/firmware.test.mjs test/delivery.test.mjs test/delta.test.mjs"
+    "test": "node --test test/classify.test.mjs test/teardown.test.mjs test/routes.test.mjs test/client.test.mjs test/lite.test.mjs test/notify.test.mjs test/firmware.test.mjs test/delivery.test.mjs test/delta.test.mjs test/rpc-cache.test.mjs"
   },
   "engines": {
     "node": ">=20"
