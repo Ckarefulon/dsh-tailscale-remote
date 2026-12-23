@@ -264,23 +264,32 @@ DSH 的 Web 首屏会把插件图里**每一个**客户端包 preload 下来，�
 - 缓存键是 `id@rev` —— DSH 每行自己的元数据哈希，一个包变了只有它自己变；
 - 首次打开：把 boot 图里缺的模块 id **一次** POST 到 `/remote-firmware/load`，服务端按行 rev
   逐段拼成一帧回传，边收边写进 Cache Storage；
+- **包内 chunk**（`plugins/<id>/client.<name>.js?rev=…`，比如 `dsh-client-ui-react` 的 6 个块）
+  走同一个入口：同一时刻被点名的几个 chunk 合并成一次 POST，不预取没被点名的块；
 - 之后打开：全部命中本地库，**一个请求都不发**；
 - 真有包更新：只把变了的那几个 id 报上去，只传它们。
 
-**为什么不会因为请求变多而变慢**（这是最关键的实测）：
+**为什么不会因为请求变多而变慢**（真实浏览器实测，Edge headless + CDP，完整页 122 模块）：
 
-| | 请求数 | 传输量 |
+| | 请求数 | 传输量（brotli） |
 |---|---:|---:|
 | 现在（4 条 combo，各自 gzip） | 4 | 4,485,625 B |
-| 固件冷启动（一条连续流，gzip 6） | **1** | 3,812,219 B（−674 KB） |
-| 固件冷启动（一条连续流，brotli q5） | **1** | **3,077,477 B（−1.41 MB，−31.4%）** |
+| 固件冷启动（一条连续流） | 1 | 3,077,477 B（−1.41 MB，−31.4%） |
 | 固件第二次打开（全都命中） | **0** | 0 |
-| 固件单包更新 | 1 | 那个包的几十 KB |
 
-整帧连续压比现在 4 条各自压**更容易吃到重复片段**，所以字节数反而更少；请求数从 4 降到 1。
+端到端（含 bootstrap 与 chunk）的真机数字：
+
+| 场景 | 插件类请求 | 说明 |
+|---|---:|---|
+| 完整页冷启动 | 5 | 1 bootstrap（保留）+ 4 次固件 POST：3,098,265 B 全量 + 99 KB 并发 chunk 批 + 两个小批；缓存 129 条 |
+| 完整页再打开 | 1 | 只剩 bootstrap（HTTP 缓存命中，0 字节）；固件 0 请求 |
+| 精简页冷启动（空缓存） | 4 | 1 bootstrap + 3 次固件 POST（1.14 MB + 99 KB + 0.75 KB）；缓存 48 条 |
+| 精简页再打开 | 1 | 只剩 bootstrap；固件 0 请求 |
+
+整帧连续压比现在 4 条各自压**更容易吃到重复片段**，所以字节数反而更少。
 换句话说：拆开只是改变了**缓存粒度**，没有增加往返。
 
-三个必须知道的细节：
+四个必须知道的细节：
 
 - **bootstrap 那个 `<script src="plugins/??…client-modules…">` 保留不动。** 模块系统本身要靠它
   执行、把 registration 塞进 `pendingQueue`；删了页面直接白屏（`HTML did not preload …/client.js`）。
@@ -288,13 +297,16 @@ DSH 的 Web 首屏会把插件图里**每一个**客户端包 preload 下来，�
   —— 那些字节改由固件那一次 POST 提供，留着只会下两遍。
 - **固件响应自己压。** DSH webserver 的 compression 只压可压缩的媒体类型，二进制类型直接放行；
   不自己压就是 6 MB 原文，比原来还差。
-- **HMR 之后用单包 URL 的 rev。** 改一个包后 DSH 会用
-  `plugins/??pkg/client.js&rev=<该包新 rev>` 重载，那里的 rev 必须覆盖 boot 图里的旧值，
-  否则会命中旧字节、执行过期代码。
+- **单成员 batch 的 rev 是组合哈希，不是 row rev。** `plugins/??pkg/client.js&rev=X` 这种形态
+  在初始加载时 X 是整条合并的哈希（哪怕只有一个成员），必须用 boot 图里的 `row.rev`；
+  只有 HMR 换包时 URL 上的 rev 才是该包自己的新 rev（判据：X 等于该包所在 batch 的 rev → 忽略）。
+- **chunk 合并必须用宏任务攒批**（`setTimeout 0`），不能用 `queueMicrotask`：并发的 `loadBundle`
+  调用各自要先 `await` 一次缓存读（微任务），微任务里就 flush 会把它们关在批次外面，
+  后加入的 chunk 永远发不出去，醒来读不到字节就回退网络。
 
 安全阀：不满足任何一条就**退回 DSH 自己的加载方式**（`<script src>`），页面照旧能开 ——
-没有 Cache Storage（隐私模式 / 老浏览器）、URL 不是 combo、某个 id 在图里没有 rev、
-帧解析失败、请求非 2xx、宿主 release 变了，都走这条路。
+没有 Cache Storage（隐私模式 / 老浏览器）、URL 不是 combo 也不是 chunk、某个 id 在图里没有 rev、
+帧解析失败、请求非 2xx，都走这条路。
 
 > 为什么不能简单地「把不要的包从图里删掉就算完」：`exports.inject` 是**服务级**
 > 门禁。像 `ui-sidebar-right` 提供的 `sidebarRight` 被 `ui-chat` 硬依赖，删了它
