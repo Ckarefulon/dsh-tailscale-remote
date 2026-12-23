@@ -63,6 +63,14 @@ import {
   parseBundleIds,
 } from './firmware.js'
 import { isIndexPath, optimizeRemoteResponse } from './delivery.js'
+import {
+  createConnectionState,
+  createDeltaRelay,
+  deltaClientSource,
+  injectDeltaClient,
+  parseAnnouncement,
+  wrapServerWebSocket,
+} from './delta.js'
 
 /** 稳定插件名。 */
 export const name = 'dsh-tailscale-remote'
@@ -796,6 +804,9 @@ function installWebSocketCompression(scope, config) {
   }
 
   const original = proto.handleUpgrade
+  // 宿主侧的出站做差中继（进程内共享一份「最近发出去的全量快照」LRU；只在 WS 压缩装上后才存在）。
+  // 只对「远端声明了本地 base」的连接生效，其它连接行为与以前一模一样。
+  const relay = createDeltaRelay()
   const patched = function patchedHandleUpgrade(req, socket, head, callback) {
     // DSH 的 gateway 自己会传 `{ zlibDeflateOptions: { level: 1 } }`（它压 569 KB 的会话快照
     // 到 123 KB 就停）；这里在真正建 socket **之前**把参数调到更省流量的档位。
@@ -804,9 +815,26 @@ function installWebSocketCompression(scope, config) {
     if (this.options !== undefined) {
       this.options.perMessageDeflate = strongerWsDeflateOptions(this.options.perMessageDeflate)
     }
+    // 出站做差：拿到底层 WebSocket 实例后先包一层门面，再把门面交给 gateway 当普通 socket 用。
+    // 远端若在 URL 里声明了本地已有的 base（tsr_delta=...），大快照只发补丁；否则原样全量。
+    // **只包 `/api/remote.mux`**：进程里别的 ws 服务器（如果有）行为保持原样，不去碰它们。
+    const isGatewayMux = typeof req?.url === 'string' && (req.url === '/api/remote.mux' || req.url.startsWith('/api/remote.mux?'))
+    if (isGatewayMux && typeof callback === 'function') {
+      const conn = createConnectionState(parseAnnouncement(req))
+      return original.call(this, req, socket, head, (websocket) => {
+        let facade
+        try {
+          facade = wrapServerWebSocket(websocket, conn, relay, { compressThreshold: 1024 })
+        } catch {
+          facade = websocket
+        }
+        callback(facade)
+      })
+    }
     return original.call(this, req, socket, head, callback)
   }
   patched.__dshTailscaleRemotePatched = true
+  patched.__dshTailscaleRemoteRelay = relay
   proto.handleUpgrade = patched
 
   scope.effect(
@@ -1361,7 +1389,10 @@ function createLiteController(scope, config, runtime) {
         const injected = injectFirmwareClient(dropped.html, firmwareClientSource())
         if (injected.changed) {
           runtime.firmware = { removedLoads: dropped.removed }
-          return injected.html
+          // 出站做差的客户端半边：给 __DSH_TRANSPORT__.createWebSocket 包一层（必须早于任何模块执行）。
+          // 它只影响远端的 WebSocket 传输层；宿主取数/算投影/事件流一个字节都不动。
+          const withDelta = injectDeltaClient(injected.html, deltaClientSource())
+          return withDelta.changed ? withDelta.html : injected.html
         }
         return out
       }),
