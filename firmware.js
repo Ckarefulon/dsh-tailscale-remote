@@ -37,6 +37,38 @@ export const FIRMWARE_MARKER = '__DSH_TAILSCALE_REMOTE_FIRMWARE__'
 /** combo URL 里每个资源的固定后缀（DSH 只用 `client.js`）。 */
 const CLIENT_SUFFIX = '/client.js'
 
+/** 包内 chunk 文件名（与 `client-modules` 的 `CLIENT_CHUNK_FILE` 同口径）。 */
+const CHUNK_FILE = /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/
+
+/**
+ * 认一个**包内 chunk** URL：`plugins/<id>/<fileName>?rev=<rev>`（精简路由同理）。
+ *
+ * 为什么 chunk 不能当普通资源走 `<script src>`：DSH 的 `require.async` / `require` 按需
+ * 加载的代码块（比如 `dsh-client-ui-react` 的 react / jsx-runtime / react-dom 五个块、
+ * `dsh-experimental-inspector` 的 settings 块）全都走 `loadBundle(url)` → `loadShared` →
+ * `packageRealms.execute` → `main.execute` → `this.loadBundle(script.url)`。它们与主包
+ * **同一个 rev**（row.rev），只是文件名不同。不接管它们，这些块每次都会绕过固件走网络。
+ * @param url - `loadBundle` 收到的 URL。
+ * @returns `{ id, fileName, rev }`；不是 chunk 或 rev 不可信时 undefined。
+ */
+export function parseChunkUrl(url) {
+  if (typeof url !== 'string') return undefined
+  // 文档相对形态没有前导斜杠（`plugins/...`），绝对 URL 才有，所以前缀要兼容两种。
+  const match = /(?:^|\/)(?:plugins|remote-lite-plugins)\/([^?#]+)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)\?([^#]*)$/.exec(url)
+  if (match === null) return undefined
+  const id = match[1]
+  const fileName = match[2]
+  // 包名里不能出现 `..` 段或反斜杠（防路径穿越）；`client-modules` 的包名本来也长不成这样。
+  if (id === '' || id.split('/').some((part) => part === '' || part === '.' || part === '..') || id.includes('\\')) return undefined
+  // `client.node.js` 是 Node 侧入口，`client-modules` 自己也不把它当 chunk 发。
+  if (fileName === 'client.node.js' || fileName.startsWith('client.node.')) return undefined
+  const revMatch = /(?:^|&)rev=([^&]+)/.exec(match[3])
+  if (revMatch === null) return undefined
+  const rev = decodeURIComponent(revMatch[1])
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(rev)) return undefined
+  return { id, fileName, rev }
+}
+
 /**
  * 从一个 combo URL 里取出模块 id 列表；不是 combo（单包 URL、chunk）时返回 undefined。
  *
@@ -69,25 +101,30 @@ export function parseBundleIds(url) {
 }
 
 /**
- * 读一个 combo URL 上自带的 rev。**只在 URL 只带一个资源时**可用。
+ * 读一个 combo URL 上自带的 rev —— **只有当它不是「单成员 batch 的组合 rev」时才算数**。
  *
- * 为什么需要它：HMR 换掉一个包之后，客户端会用**单资源 URL**
- * （`plugins/??pkg/client.js&rev=<该包自己的新 rev>`）重新加载 —— 那里的 rev 说的就是
- * 那个包，必须优先于 boot 图里的旧值，否则会命中旧字节、执行到过期代码。
- * 多资源的 combo URL 上那个 rev 是「整条合并的哈希」，与任何单个包都无关，不能用。
+ * 两种 URL 形态长得一模一样（`plugins/??pkg/client.js&rev=X`），但 X 的含义不同：
+ *   - 初始加载：`initialUrl = batch.url`，X 是**整条合并的哈希**（哪怕这条只有一个成员，
+ *     也还是组合哈希，与 row.rev 不同）。此时必须用 boot 图里的 row.rev；
+ *   - HMR 换包：`atRevision(row.url, rev)`，X 是**该包自己的新 rev**，必须覆盖图里的旧值，
+ *     否则会命中旧字节、执行过期代码。
+ * 判据：X 等于该包所在 batch 的 rev → 是初始加载的组合 rev，忽略；否则 → HMR 的包 rev。
  * @param url - `loadBundle` 收到的 URL。
  * @param ids - 同一个 URL 解析出来的模块 id。
+ * @param batchRev - 该 id 所在 batch 的 rev（来自 boot 图）；未知时传 undefined。
  * @returns 该 URL 声明的 rev；不可用时 undefined。
  */
-export function revisionOfUrl(url, ids) {
+export function revisionOfUrl(url, ids, batchRev) {
   if (typeof url !== 'string' || !Array.isArray(ids) || ids.length !== 1) return undefined
   const match = /[?&]rev=([^&#]+)/.exec(url)
   if (match === null) return undefined
   const rev = decodeURIComponent(match[1])
   // DSH 现在的 rev 是 12 位十六进制（`HASH_REVISION_LENGTH`），但别把形状焊死：
   // 只要求「像一段不透明标识、且不可能带路径分隔符」。放宽是安全的一侧 ——
-  // 误判成有效 rel 只会多取一次字节；误判成无效会命中**旧**字节并执行过期代码。
-  return /^[A-Za-z0-9_-]{6,64}$/.test(rev) ? rev : undefined
+  // 误判成有效 rev 只会多取一次字节；误判成无效会命中**旧**字节并执行过期代码。
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(rev)) return undefined
+  if (typeof batchRev === 'string' && batchRev === rev) return undefined
+  return rev
 }
 
 /**
@@ -168,6 +205,7 @@ const g=globalThis
 if(g[C.marker]!==undefined)return
 if(typeof g.caches==='undefined'||typeof g.caches.open!=='function')return
 const revOf=new Map()
+const batchRevOf=new Map()
 let release
 let ready=false
 let opening=null
@@ -181,6 +219,10 @@ const prime=()=>{
   if(row===null||typeof row!=='object')continue
   if(typeof row.id!=='string'||typeof row.rev!=='string')continue
   revOf.set(row.id,row.rev)
+ }
+ for(const batch of Array.isArray(boot.batches)?boot.batches:[]){
+  if(batch===null||typeof batch!=='object'||typeof batch.rev!=='string'||!Array.isArray(batch.entries))continue
+  for(const id of batch.entries)batchRevOf.set(id,batch.rev)
  }
  release=boot.release
  ready=true
@@ -205,14 +247,33 @@ const idsOf=(url)=>{
  }
  return ids
 }
+// 包内 chunk：\`plugins/<id>/<fileName>?rev=<rev>\`（精简路由同理）。与主包同一个 rev。
+const chunkOf=(url)=>{
+ if(typeof url!=='string')return undefined
+ const m=/(?:^|\\/)(?:plugins|remote-lite-plugins)\\/([^?#]+)\\/(client\\.[A-Za-z0-9][A-Za-z0-9._-]*\\.js)\\?([^#]*)$/.exec(url)
+ if(m===null)return undefined
+ const fileName=m[2]
+ if(fileName==='client.node.js'||fileName.startsWith('client.node.'))return undefined
+ const rm=/(?:^|&)rev=([^&]+)/.exec(m[3])
+ if(rm===null)return undefined
+ const rev=decodeURIComponent(rm[1])
+ if(!/^[A-Za-z0-9_-]{6,64}$/.test(rev))return undefined
+ return { id:m[1], fileName, rev }
+}
 const revOfUrl=(url,ids)=>{
  if(ids.length!==1)return undefined
  const m=/[?&]rev=([^&#]+)/.exec(url)
  if(m===null)return undefined
  const rev=decodeURIComponent(m[1])
- return /^[A-Za-z0-9_-]{6,64}$/.test(rev)?rev:undefined
+ if(!/^[A-Za-z0-9_-]{6,64}$/.test(rev))return undefined
+ // 初始加载给的是 batch.url，它的 rev 是整条合并的哈希（哪怕只有一个成员）；
+ // 只有 HMR 换包时 URL 上的 rev 才是该包自己的新 rev。相等即组合 rev，忽略。
+ const batchRev=batchRevOf.get(ids[0])
+ if(typeof batchRev==='string'&&batchRev===rev)return undefined
+ return rev
 }
 const key=(id,rev)=>C.origin+encodeURIComponent(id)+'@'+rev
+const chunkKey=(id,fileName,rev)=>C.origin+'chunk/'+encodeURIComponent(id)+'/'+fileName+'@'+rev
 const runScript=(code)=>{
  const el=document.createElement('script')
  el.textContent=code
@@ -227,6 +288,7 @@ const plainLoad=(url)=>new Promise((resolve,reject)=>{
  el.addEventListener('error',()=>{el.remove();reject(new Error('client-modules: bundle script '+url+' failed to load'))},{once:true})
  document.head.appendChild(el)
 })
+// 请求体里每项是「模块 id」或「模块 id + / + chunk 文件名」。宿主按同一口径解析。
 const request=async(wanted)=>{
  const response=await fetch(C.path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'content-type':'application/json'},body:JSON.stringify({release,ids:[...wanted]})})
  if(!response.ok)throw new Error('firmware: '+String(response.status))
@@ -243,9 +305,13 @@ const request=async(wanted)=>{
   if(end>bytes.length)throw new Error('firmware: frame is truncated')
   const code=decoder.decode(bytes.subarray(at,end))
   at=end
-  revOf.set(item.id,item.rev)
-  wanted.delete(item.id)
-  try{await cache.put(key(item.id,item.rev),new Response(code,{headers:{'content-type':'text/javascript; charset=utf-8'}}))}catch(_e){}
+  if(typeof item.fileName==='string'){
+   try{await cache.put(chunkKey(item.id,item.fileName,item.rev),new Response(code,{headers:{'content-type':'text/javascript; charset=utf-8'}}))}catch(_e){}
+  }else{
+   revOf.set(item.id,item.rev)
+   wanted.delete(item.id)
+   try{await cache.put(key(item.id,item.rev),new Response(code,{headers:{'content-type':'text/javascript; charset=utf-8'}}))}catch(_e){}
+  }
  }
 }
 const readOne=async(id)=>{
@@ -253,6 +319,12 @@ const readOne=async(id)=>{
  if(typeof rev!=='string')return undefined
  try{
   const hit=await (await store()).match(key(id,rev))
+  return hit===undefined?undefined:await hit.text()
+ }catch(_e){return undefined}
+}
+const readChunk=async(chunk)=>{
+ try{
+  const hit=await (await store()).match(chunkKey(chunk.id,chunk.fileName,chunk.rev))
   return hit===undefined?undefined:await hit.text()
  }catch(_e){return undefined}
 }
@@ -265,18 +337,30 @@ const ensureAll=async()=>{
 const load=async(url)=>{
  if(!prime())return plainLoad(url)
  const ids=idsOf(url)
- if(ids===undefined)return plainLoad(url)
- const pinned=revOfUrl(url,ids)
- if(pinned!==undefined)revOf.set(ids[0],pinned)
- if(priming===null)priming=ensureAll().catch(()=>{})
- try{await priming}catch(_e){}
- const bodies=[]
- for(const id of ids){
-  const body=await readOne(id)
-  if(typeof body!=='string')return plainLoad(url)
-  bodies.push(body)
+ if(ids!==undefined){
+  const pinned=revOfUrl(url,ids)
+  if(pinned!==undefined)revOf.set(ids[0],pinned)
+  if(priming===null)priming=ensureAll().catch(()=>{})
+  try{await priming}catch(_e){}
+  const bodies=[]
+  for(const id of ids){
+   const body=await readOne(id)
+   if(typeof body!=='string')return plainLoad(url)
+   bodies.push(body)
+  }
+  runScript(bodies.join(''))
+  return
  }
- runScript(bodies.join(''))
+ const chunk=chunkOf(url)
+ if(chunk===undefined)return plainLoad(url)
+ let code=await readChunk(chunk)
+ if(typeof code!=='string'){
+  // chunk 不在 boot 图里：按需单独要这一个（缓存键仍是 id/file@rev）。
+  try{await request(new Set([chunk.id+'/'+chunk.fileName]))}catch(_e){}
+  code=await readChunk(chunk)
+ }
+ if(typeof code!=='string')return plainLoad(url)
+ runScript(code)
 }
 const guarded=(url)=>load(url).catch(()=>plainLoad(url))
 const transport=g.__DSH_TRANSPORT__||(g.__DSH_TRANSPORT__={})

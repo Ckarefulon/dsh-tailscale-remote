@@ -816,6 +816,9 @@ function installWebSocketCompression(scope, config) {
 /** 固件请求体上限（字节）。122 个包名约 6 KB，留足余量但绝不无限读。 */
 const FIRMWARE_REQUEST_MAX_BYTES = 256 * 1024
 
+/** 包内 chunk 文件名白名单（与 `client-modules` 的 `CLIENT_CHUNK_FILE` 同口径）。 */
+const CHUNK_FILE = /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/
+
 /**
  * 读一个 JSON 请求体（带上限）。超限或解析失败都返回 undefined —— 调用方回 400，
  * 客户端那条 URL 就退回普通 `<script src>`，页面照旧能开。
@@ -981,6 +984,40 @@ function createLiteController(scope, config, runtime) {
   }
 
   /**
+   * 读一个包内 chunk 的字节（`client.<name>.js`），读不到返回 undefined。
+   *
+   * 路径规则与 `client-modules` 的 `chunkResponse` 一致：`dirname(clientPath(id)) + '/' + fileName`。
+   * 文件名必须先过 `CHUNK_FILE` 白名单（`client.<name>.js`，不含路径分隔符），绝不能让客户端
+   * 用 `../../` 之类读到包外。同样按文件时间戳缓存（运行期改 chunk 也能立刻生效）。
+   * @param id - 包名。
+   * @param fileName - chunk 文件名。
+   * @returns 原始字节或 undefined。
+   */
+  const readChunk = async (id, fileName) => {
+    if (!CHUNK_FILE.test(fileName) || fileName === 'client.node.js' || fileName.startsWith('client.node.')) return undefined
+    const main = clientModules.clientPath(id)
+    if (typeof main !== 'string') return undefined
+    const path = join(dirname(main), fileName)
+    const key = `${id}/${fileName}|chunk`
+    let stamp
+    try {
+      const info = await stat(path)
+      stamp = `${info.mtimeMs}:${info.size}`
+    } catch {
+      return undefined
+    }
+    const cached = bundleCache.get(key)
+    if (cached !== undefined && cached.stamp === stamp) return cached.bytes
+    try {
+      const raw = await readFile(path)
+      bundleCache.set(key, { stamp, bytes: raw })
+      return raw
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
    * 把一个合并请求的正文压好并缓存。
    *
    * 缓存键是「包名 + 正文哈希 + 协商到的编码」。
@@ -1070,6 +1107,26 @@ function createLiteController(scope, config, runtime) {
     for (const raw of body.ids) {
       if (typeof raw !== 'string' || seen.has(raw)) continue
       seen.add(raw)
+      // 两种请求形态：`<id>`（模块主包）与 `<id>/<fileName>`（包内 chunk）。
+      // 用 lastIndexOf：scoped 包名（`@scope/name`）本身含 `/`，而 fileName 永不含 `/`。
+      const slash = raw.lastIndexOf('/')
+      if (slash > 0) {
+        const id = raw.slice(0, slash)
+        const fileName = raw.slice(slash + 1)
+        const rev = revOf.get(id)
+        if (rev === undefined) {
+          stale.push(raw)
+          continue
+        }
+        const bytes = await readChunk(id, fileName)
+        if (bytes === undefined) {
+          stale.push(raw)
+          continue
+        }
+        // chunk 同样按 `buildComboScript([chunk])` 口径：`prepareSource + ';\n'`。
+        items.push({ id, fileName, rev, body: composeComboBody([bytes]) })
+        continue
+      }
       const rev = revOf.get(raw)
       if (rev === undefined) {
         // 图里已经没有这个包了（被卸载/HMR 换成别的 id）：让客户端把本地副本丢掉。

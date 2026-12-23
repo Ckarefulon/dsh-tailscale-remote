@@ -10,6 +10,7 @@ import {
   frameFirmwareResponse,
   injectFirmwareClient,
   parseBundleIds,
+  parseChunkUrl,
   parseFirmwareFrame,
   revisionOfUrl,
 } from '../firmware.js'
@@ -47,18 +48,46 @@ test('parseBundleIds：不是 combo 的一律不算（让调用方退回普通�
   assert.equal(parseBundleIds(42), undefined)
 })
 
-test('revisionOfUrl：只有单资源 URL 上的 rev 可信（HMR 换包后走这条）', () => {
+test('revisionOfUrl：单成员 batch 的组合 rev 必须忽略，只有 HMR 的包 rev 才覆盖', () => {
   const one = ['@x/y']
   const two = ['a', 'b']
-  // 单资源 URL：那个 rev 就是该包的 rev。
+  // 初始加载给的是 batch.url：哪怕只有一个成员，rev 也是组合哈希 → 忽略，用 boot 图里的 row.rev。
+  assert.equal(revisionOfUrl('plugins/??dsh-providers-hub/client.js&rev=3ff0aba8a089', one, '3ff0aba8a089'), undefined)
+  // 同样的 URL 形态，但 rev 与 batch rev 不同 → 是 HMR 换包后的新包 rev，必须覆盖。
+  assert.equal(revisionOfUrl('plugins/??dsh-providers-hub/client.js&rev=d0e6c9458b85', one, '3ff0aba8a089'), 'd0e6c9458b85')
+  // 不知道 batch rev 时：没有理由认为它是组合 rev，按 HMR 处理（宁可多取一次也不吃旧字节）。
   assert.equal(revisionOfUrl('plugins/??@x/y/client.js&rev=d0e6c9458b85', one), 'd0e6c9458b85')
-  assert.equal(revisionOfUrl('plugins/??@x/y/client.js?rev=abc123', one), 'abc123')
   // 多资源：那里是「整条合并的哈希」，与任何单包无关，不能用。
   assert.equal(revisionOfUrl('plugins/??a/client.js,b/client.js&rev=5e600e9e3660', two), undefined)
   // 没有 rev / 形状可疑：不认。
   assert.equal(revisionOfUrl('plugins/??@x/y/client.js', one), undefined)
   assert.equal(revisionOfUrl('plugins/??@x/y/client.js&rev=../evil', one), undefined)
   assert.equal(revisionOfUrl(undefined, one), undefined)
+})
+
+test('parseChunkUrl：认包内 chunk（plugins 与精简路由两种前缀），拒绝非 chunk', () => {
+  assert.deepEqual(
+    parseChunkUrl('plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=41d13fff5099'),
+    { id: '@deepseek-ai/dsh-client-ui-react', fileName: 'client.react.js', rev: '41d13fff5099' },
+  )
+  assert.deepEqual(
+    parseChunkUrl('remote-lite-plugins/@x/y/client.helper-1.js?rev=abcdef123456'),
+    { id: '@x/y', fileName: 'client.helper-1.js', rev: 'abcdef123456' },
+  )
+  // 绝对 URL 也能拆。
+  assert.deepEqual(
+    parseChunkUrl('https://host/plugins/@x/y/client.react.js?rev=41d13fff5099'),
+    { id: '@x/y', fileName: 'client.react.js', rev: '41d13fff5099' },
+  )
+  // combo 不是 chunk；node 入口不是 chunk；缺 rev / 非法 rev / 带路径的文件名都不认。
+  assert.equal(parseChunkUrl('plugins/??@x/y/client.js&rev=41d13fff5099'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/client.node.js?rev=41d13fff5099'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/client.node.worker.js?rev=41d13fff5099'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/client.react.js'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/client.react.js?rev=../evil'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/../../client.react.js?rev=41d13fff5099'), undefined)
+  assert.equal(parseChunkUrl('plugins/@x/y/assets/logo.svg?rev=41d13fff5099'), undefined)
+  assert.equal(parseChunkUrl(undefined), undefined)
 })
 
 // —— 帧编解码 ————————————————————————————————————————————————————————————————
@@ -184,12 +213,26 @@ function makeSandbox(boot, shared) {
       put: async (key, response) => { shared.set(key, await response.text()) },
     }),
   }
+  const revFor = (id) => (boot.entries.find((row) => row.id === id) || {}).rev || `r-${id}`
   const fetch = async (url, init) => {
     calls.fetch += 1
     const body = JSON.parse(init.body)
     calls.bodies.push(body)
-    const items = body.ids.map((id) => ({ id, rev: `r-${id}`, body: `/*${id}*/` }))
-    const header = JSON.stringify({ version: FIRMWARE_VERSION, items: items.map((i) => ({ id: i.id, rev: i.rev, len: Buffer.byteLength(i.body) })) })
+    // 请求项可能是 `<id>`（主包）或 `<id>/<fileName>`（chunk）；帧里分别回带 fileName 与否。
+    const items = body.ids.map((raw) => {
+      const slash = raw.lastIndexOf('/')
+      if (slash > 0) {
+        const id = raw.slice(0, slash)
+        const fileName = raw.slice(slash + 1)
+        // chunk 的 rev 与所属主包一致（真实宿主就是这么回的）。
+        return { id, fileName, rev: revFor(id), body: `/*chunk:${id}/${fileName}*/` }
+      }
+      return { id: raw, rev: revFor(raw), body: `/*${raw}*/` }
+    })
+    const header = JSON.stringify({
+      version: FIRMWARE_VERSION,
+      items: items.map((i) => ({ id: i.id, rev: i.rev, len: Buffer.byteLength(i.body), ...(i.fileName === undefined ? {} : { fileName: i.fileName }) })),
+    })
     const payload = `${header}\n${items.map((i) => i.body).join('')}`
     return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(payload).buffer }
   }
@@ -210,9 +253,21 @@ function makeSandbox(boot, shared) {
   return { sandbox, head, calls, shared }
 }
 
+// 图里的 batch 与 DSH 同构：rev 是整条合并的哈希（与 row.rev 不同），哪怕只有一个成员。
 const BOOT3 = {
   release: { version: '9.9.9' },
   entries: [{ id: 'a', rev: 'r-a' }, { id: 'b', rev: 'r-b' }, { id: 'c', rev: 'r-c' }],
+  batches: [
+    { phase: 'application', url: 'remote-lite-plugins/??a/client.js,b/client.js,c/client.js&rev=batch-abc', rev: 'batch-abc', entries: ['a', 'b', 'c'] },
+  ],
+}
+const BOOT_SINGLE = {
+  release: { version: '9.9.9' },
+  entries: [{ id: 'a', rev: 'r-a' }, { id: 'b', rev: 'r-b' }, { id: 'c', rev: 'r-c' }, { id: 'hub', rev: 'row-hub' }],
+  batches: [
+    { phase: 'application', url: 'plugins/??a/client.js,b/client.js,c/client.js&rev=batch-abc', rev: 'batch-abc', entries: ['a', 'b', 'c'] },
+    { phase: 'application', url: 'plugins/??hub/client.js&rev=batch-hub', rev: 'batch-hub', entries: ['hub'] },
+  ],
 }
 
 test('内联客户端：装上 loadBundle 并留下标记；没有 Cache Storage 就什么都不做', () => {
@@ -273,26 +328,68 @@ test('内联客户端：只有单个包变了时，只传那一个（不是整�
   assert.equal(next.head[0].inline, '/*a*//*b*//*c*/')
 })
 
-test('内联客户端：HMR 之后的单包 URL 用 URL 上的 rev 覆盖图里的旧值', async () => {
+test('内联客户端：HMR 之后的单包 URL 用 URL 上的 rev 覆盖图里的旧值（且不把它当组合 rev）', async () => {
   const shared = new Map()
   const cold = makeSandbox(BOOT3, shared)
-  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??a/client.js,b/client.js,c/client.js&rev=old')
-  // 模拟 HMR：图还是旧的（r-b），但这次 URL 明确说是 r-b-HMR。
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('remote-lite-plugins/??a/client.js,b/client.js,c/client.js&rev=batch-abc')
+  assert.equal(cold.calls.fetch, 1)
+  // 模拟 HMR：图还是旧的（r-b），但这次 URL 明确说是 r-b-HMR（与 batch rev 不同）。
   const hmr = makeSandbox(BOOT3, shared)
   await hmr.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??b/client.js&rev=r-b-HMR')
   assert.equal(hmr.calls.fetch, 1, '新 rev 必须去取一次，不能命中旧字节')
   assert.deepEqual(hmr.calls.bodies[0].ids, ['b'])
+  assert.equal(hmr.head.at(-1).inline, '/*b*/')
+})
+
+test('内联客户端：单成员 batch 的组合 rev 不能覆盖 row.rev（真实浏览器里 hub 走的就是这条）', async () => {
+  const shared = new Map()
+  const cold = makeSandbox(BOOT_SINGLE, shared)
+  // 冷启动只加载那条单成员 batch（bootstrap 除外）。
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??hub/client.js&rev=batch-hub')
+  assert.equal(cold.calls.fetch, 1)
+  // 不能因为把 batch rev 当成 row rev 而回退到 <script src>。
+  assert.equal(cold.head.filter((h) => h.src !== undefined).length, 0, '不能回退到网络加载')
+  assert.equal(cold.head[0].inline, '/*hub*/')
+  // 再次打开：命中本地库，零请求。
+  const warm = makeSandbox(BOOT_SINGLE, shared)
+  await warm.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??hub/client.js&rev=batch-hub')
+  assert.equal(warm.calls.fetch, 0)
+  assert.equal(warm.head[0].inline, '/*hub*/')
+})
+
+test('内联客户端：包内 chunk 也走固件——首次按需取一个，之后命中本地库零请求', async () => {
+  const shared = new Map()
+  // 带 ui-react 的图：它的五个 chunk 在真实浏览器里就是这种 URL。
+  const boot = {
+    release: { version: '9.9.9' },
+    entries: [{ id: '@deepseek-ai/dsh-client-ui-react', rev: 'r-react' }, { id: 'b', rev: 'r-b' }],
+    batches: [{ phase: 'application', url: 'plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x', rev: 'batch-x', entries: ['@deepseek-ai/dsh-client-ui-react', 'b'] }],
+  }
+  const cold = makeSandbox(boot, shared)
+  // 先让 boot 图里两个主包都进库（模拟一次正常启动）。
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x')
+  assert.equal(cold.calls.fetch, 1)
+  // 包内 chunk：URL 上的 rev 是该包自己的 rev（与主包一致）。
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=r-react')
+  assert.equal(cold.calls.fetch, 2, 'chunk 第一次要按需取')
+  assert.deepEqual(cold.calls.bodies[1].ids, ['@deepseek-ai/dsh-client-ui-react/client.react.js'])
+  assert.equal(cold.head.at(-1).inline, '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react.js*/')
+  // 同一个 chunk 再来：命中本地库，不发请求。
+  const before = cold.calls.fetch
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=r-react')
+  assert.equal(cold.calls.fetch, before, 'chunk 第二次必须零请求')
+  assert.equal(cold.head.at(-1).inline, '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react.js*/')
 })
 
 test('内联客户端：不是 combo / 请求失败 / 帧坏掉时退回普通 <script src>', async () => {
   const shared = new Map()
   const env = makeSandbox(BOOT3, shared)
-  await env.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/x/client.chunk123.js?rev=1')
-  assert.equal(env.head.at(-1).src, 'plugins/@deepseek-ai/x/client.chunk123.js?rev=1')
+  // 普通静态资源（非 chunk、非 combo）不归固件管。
+  await env.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/x/assets/logo.svg')
+  assert.equal(env.head.at(-1).src, 'plugins/@deepseek-ai/x/assets/logo.svg')
 
+  // 请求失败：退回普通加载（页面照旧能开）。
   const failing = makeSandbox(BOOT3, shared)
-  failing.sandbox.fetch = async () => ({ ok: false, status: 503 })
-  // 换掉实现里的 fetch 不会生效（闭包已捕获），所以直接用一个会失败的环境重装。
   const brokenSource = firmwareClientSource()
   const sandbox2 = { caches: failing.sandbox.caches, document: failing.sandbox.document, fetch: async () => ({ ok: false, status: 503 }), __DSH_BOOT__: BOOT3 }
   new Function('globalThis', 'caches', 'document', 'fetch', 'TextDecoder', 'Response', 'setTimeout', 'decodeURIComponent', brokenSource)(
@@ -300,9 +397,8 @@ test('内联客户端：不是 combo / 请求失败 / 帧坏掉时退回普通 <
     class { async text() { return '' } }, setTimeout, decodeURIComponent,
   )
   await sandbox2.__DSH_TRANSPORT__.loadBundle('plugins/??a/client.js&rev=r-a')
-  assert.equal(sandbox2.document.head.appendChild !== undefined, true)
-  const last = failing.sandbox.document.head.appendChild
-  assert.equal(typeof last, 'function')
+  // 拿不到字节时绝不能执行半截脚本：必须出现 <script src> 回退。
+  assert.equal(failing.head.filter((h) => h.src !== undefined).length, 1, '失败时必须退回普通 <script src>')
 })
 
 test('内联客户端：图里没有某个 id 时那一条退回普通加载（不会拼出半截脚本）', async () => {
