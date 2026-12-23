@@ -701,15 +701,24 @@ test('控制器：服务缺席时返回 undefined（桌面端就是这条路，�
   assert.equal(createLiteController(noModules, LITE_CONFIG, freshRuntime({})), undefined)
 })
 
-test('控制器：开关关掉时 tapIndex 原样返回（一个字节都不改）', () => {
+test('控制器：开关关掉时不裁图，但固件仍然装上（只传增量对两种模式都生效）', () => {
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = freshRuntime({})
   const controller = createLiteController(scope, LITE_CONFIG, runtime)
   controller.setMode('full')
 
   const html = SAMPLE_INDEX
-  assert.equal(scope.store.webServer.taps[0](html), html)
+  const out = scope.store.webServer.taps[0](html)
   assert.equal(controller.liteEnabled(), false)
+  // 图原样保留、没有精简标记。
+  assert.ok(out.includes('globalThis["__DSH_BOOT__"]'))
+  assert.ok(!out.includes('"__DSH_TAILSCALE_REMOTE_LITE__"'))
+  // 固件必须装上：它是「按模块存本地」的那一层，与精简无关。
+  assert.ok(out.includes('data-dsh-tailscale-remote-firmware'))
+  assert.ok(out.includes('__DSH_TAILSCALE_REMOTE_FIRMWARE__'))
+  // 重复的 combo 预载/脚本要被删掉（否则同一批字节下载两遍）。
+  assert.ok(!out.includes('<link rel="preload" as="script" href="plugins/??'))
+  assert.ok(!out.includes('<script src="plugins/??'))
 })
 
 test('控制器：开关打开时真的改写，并把结果记进 runtime 供状态端点观察', () => {
@@ -724,23 +733,27 @@ test('控制器：开关打开时真的改写，并把结果记进 runtime 供�
   assert.ok(runtime.lite.ids.length < SAMPLE_GRAPH.entries.length, '必须真的裁掉了包')
 })
 
-test('控制器：白名单在活图上失配时原样返回完整页面（绝不发残缺页面）', () => {
+test('控制器：白名单在活图上失配时不裁图，但固件仍然装上（页面照常能开）', () => {
   const scope = liteScope({ graph: { rev: 'r', entries: [{ id: '@x', url: 'u', rev: 'v' }], batches: [] } })
   const runtime = freshRuntime({})
   createLiteController(scope, LITE_CONFIG, runtime)
 
   const html = SAMPLE_INDEX
-  assert.equal(scope.store.webServer.taps[0](html), html, '算不出精简图就必须原样返回')
+  const out = scope.store.webServer.taps[0](html)
+  assert.ok(out.includes('globalThis["__DSH_BOOT__"]'), '算不出精简图就必须保留原图')
+  assert.ok(!out.includes('"__DSH_TAILSCALE_REMOTE_LITE__"'))
   assert.equal(runtime.lite, undefined)
   assert.ok(scope.logs.some((line) => line.includes('seed-mismatch')), '必须留下日志，别静默')
 })
 
-test('控制器：config.lite=false 时永不精简（配置默认关掉了）', () => {
+test('控制器：config.lite=false 时永不精简，但固件仍然装上', () => {
   const scope = liteScope({ graph: SAMPLE_GRAPH })
   const runtime = freshRuntime({})
   const controller = createLiteController(scope, { ...CONFIG, lite: false }, runtime)
   assert.equal(controller.liteEnabled(), false)
-  assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
+  const out = scope.store.webServer.taps[0](SAMPLE_INDEX)
+  assert.ok(!out.includes('"__DSH_TAILSCALE_REMOTE_LITE__"'))
+  assert.ok(out.includes('data-dsh-tailscale-remote-firmware'))
 })
 
 test('控制器：默认精简，切到完整后真的发完整页，再切回精简（选择由 runtime 记住）', () => {
@@ -753,11 +766,13 @@ test('控制器：默认精简，切到完整后真的发完整页，再切回�
   assert.equal(controller.liteEnabled(), true)
   assert.notEqual(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
 
-  // 切到完整：发完整页，一个字节都不改。
+  // 切到完整：图不再裁（固件仍会装 —— 它是「只传增量」的通用层，与精简无关）。
   controller.setMode('full')
   assert.equal(controller.mode(), 'full')
   assert.equal(controller.liteEnabled(), false)
-  assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
+  const full = scope.store.webServer.taps[0](SAMPLE_INDEX)
+  assert.ok(!full.includes('__DSH_TAILSCALE_REMOTE_LITE__'), '完整页不该有精简标记')
+  assert.ok(full.includes('globalThis["__DSH_BOOT__"]'), '完整页的 __DSH_BOOT__ 必须原样保留')
 
   // 切回精简。
   controller.setMode('lite')
@@ -773,7 +788,8 @@ test('控制器：config.lite=false 是硬开关，谁也没法让它发精简�
   // 反过来一样：配置关了，就算有人把 runtime 设成 full 也还是完整页（本来就是完整页）。
   controller.setMode('full')
   assert.equal(controller.liteEnabled(), false)
-  assert.equal(scope.store.webServer.taps[0](SAMPLE_INDEX), SAMPLE_INDEX)
+  const out = scope.store.webServer.taps[0](SAMPLE_INDEX)
+  assert.ok(!out.includes('__DSH_TAILSCALE_REMOTE_LITE__'))
 })
 
 test('外壳缓存：内容哈希的 /assets 判定（只认 Vite 那种带哈希的文件名）', () => {

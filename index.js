@@ -33,7 +33,7 @@
 
 import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -53,6 +53,15 @@ import {
   stripClientSuffix,
   stripNotifyClient,
 } from './lite.js'
+import {
+  FIRMWARE_PATH,
+  FIRMWARE_ROUTE,
+  dropDuplicatedLoads,
+  firmwareClientSource,
+  frameFirmwareResponse,
+  injectFirmwareClient,
+  parseBundleIds,
+} from './firmware.js'
 
 /** 稳定插件名。 */
 export const name = 'dsh-tailscale-remote'
@@ -804,6 +813,48 @@ function installWebSocketCompression(scope, config) {
  *    白名单里，闭包也不会带上它（没有任何保留包 inject 它）。已实测：精简集里没有第二个
  *    会触发图同步的包。
  */
+/** 固件请求体上限（字节）。122 个包名约 6 KB，留足余量但绝不无限读。 */
+const FIRMWARE_REQUEST_MAX_BYTES = 256 * 1024
+
+/**
+ * 读一个 JSON 请求体（带上限）。超限或解析失败都返回 undefined —— 调用方回 400，
+ * 客户端那条 URL 就退回普通 `<script src>`，页面照旧能开。
+ * @param req - node:http 的 IncomingMessage。
+ * @param limit - 字节上限。
+ * @returns 解析后的 JSON，或 undefined。
+ */
+function readJsonBody(req, limit) {
+  return new Promise((resolve) => {
+    const chunks = []
+    let size = 0
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      resolve(value)
+    }
+    req.on('data', (chunk) => {
+      if (done) return
+      size += chunk.length
+      if (size > limit) {
+        finish(undefined)
+        req.destroy?.()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        finish(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        finish(undefined)
+      }
+    })
+    req.on('error', () => finish(undefined))
+    req.on('aborted', () => finish(undefined))
+  })
+}
+
 /**
  * 给一次响应套上「不可变缓存」头（只改 `cache-control`，其它原样）。
  *
@@ -955,6 +1006,87 @@ function createLiteController(scope, config, runtime) {
     return record
   }
 
+  /**
+   * 固件请求：`POST /remote-firmware/load`，正文 `{ release, ids: [id...] }`。
+   *
+   * 这是「只传增量」的落点。客户端把**缺的** id 一次报上来（一个请求，一次往返），
+   * 宿主按行 rev 逐段拼好回一帧。冷启动就是 boot 图里的全部模块，之后通常什么都不缺。
+   *
+   * 为什么按 id 而不是按 combo URL：combo 的缓存粒度是整条，一个成员变更是 2 MB；
+   * 按 id 拿到的是**每个包自己的 rev**，一个包变了只有它那几十 KB 要传。
+   *
+   * 安全阀：id 必须是当前图里的行；rev 取自行本身（不信任客户端报的 rev，避免
+   * 被诱导去读一个任意路径）。解析不了/超量一律 400/413，客户端那条 URL 就退回
+   * 普通 `<script src>`，页面照旧能开。
+   */
+  const serveFirmware = async (req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'cache-control': 'no-store' })
+      res.end()
+      return
+    }
+    const body = await readJsonBody(req, FIRMWARE_REQUEST_MAX_BYTES)
+    if (body === undefined || !Array.isArray(body.ids)) {
+      res.writeHead(400, { 'cache-control': 'no-store' })
+      res.end()
+      return
+    }
+    // 与客户端同一口径的 revision 表：id 只在图里、且能读到字节时才答应。
+    const graph = clientModules.graph()
+    const revOf = new Map()
+    for (const row of Array.isArray(graph?.entries) ? graph.entries : []) {
+      if (row !== null && typeof row === 'object' && typeof row.id === 'string' && typeof row.rev === 'string') {
+        revOf.set(row.id, row.rev)
+      }
+    }
+    const items = []
+    const stale = []
+    const seen = new Set()
+    for (const raw of body.ids) {
+      if (typeof raw !== 'string' || seen.has(raw)) continue
+      seen.add(raw)
+      const rev = revOf.get(raw)
+      if (rev === undefined) {
+        // 图里已经没有这个包了（被卸载/HMR 换成别的 id）：让客户端把本地副本丢掉。
+        stale.push(raw)
+        continue
+      }
+      const bytes = await readBundle(raw)
+      if (bytes === undefined) {
+        stale.push(raw)
+        continue
+      }
+      // 与 combo 同口径：每段自成一篇、`;\n` 收尾，客户端拼起来就是一个合法脚本。
+      items.push({ id: raw, rev, body: composeComboBody([bytes]) })
+    }
+    const frame = frameFirmwareResponse(items, { stale })
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      // 内容本身按 id@rev 寻址，这条响应不必被任何缓存保存。
+      'cache-control': 'no-store',
+      vary: 'Accept-Encoding',
+    })
+    res.end(frame)
+  }
+
+  // 固件取件路由。注册成独立前缀，与 `/plugins`、`/remote-lite-plugins` 都不冲突。
+  scope.effect(
+    () =>
+      webServer.register({
+        kind: 'prefix',
+        path: FIRMWARE_ROUTE,
+        handler: (req, res) =>
+          serveFirmware(req, res).catch((error) => {
+            logger.warn(`tailscale-remote: 固件请求处理失败：${String(error?.message ?? error)}`)
+            if (!res.headersSent) {
+              res.writeHead(500, { 'cache-control': 'no-store' })
+              res.end()
+            }
+          }),
+      }),
+    'tailscale-remote: firmware route',
+  )
+
   /** 精简合并请求：`<路由>/??<包名>/client.js,...&rev=<rev>`。 */
   const serveLiteBundle = async (req, res) => {
     const url = req.url ?? '/'
@@ -1062,29 +1194,43 @@ function createLiteController(scope, config, runtime) {
   scope.effect(
     () =>
       webServer.tapIndex((html) => {
-        if (!liteEnabled()) return html
-        const lite = currentLite()
-        if (lite === undefined) {
-          // 白名单在活图上失配（多半是 DSH 升级拆/改了包）。**宁可多发几 MB，也不能
-          // 发一个残缺页面** —— 手机上用户没有任何自救手段。只记一次日志，别刷屏。
-          warnLiteUnavailable('seed-mismatch')
-          return html
+        let out = html
+        if (liteEnabled()) {
+          const lite = currentLite()
+          if (lite === undefined) {
+            // 白名单在活图上失配（多半是 DSH 升级拆/改了包）。**宁可多发几 MB，也不能
+            // 发一个残缺页面** —— 手机上用户没有任何自救手段。只记一次日志，别刷屏。
+            warnLiteUnavailable('seed-mismatch')
+          } else {
+            const result = rewriteIndex(out, { lite, hide: config.liteHide ?? LITE_HIDE })
+            if (!result.changed) {
+              warnLiteUnavailable(result.reason)
+            } else {
+              runtime.lite = {
+                ids: lite.ids,
+                removed: result.removed,
+                preloads: result.preloads,
+                // 压缩是**惰性**挂上的：这里只报「有没有武装」，不触发它。
+                compress: websocketPatch === undefined ? undefined : 'websocket',
+                rawBytes: comboCache.get([...comboCache.keys()][0])?.rawBytes,
+                wireBytes: [...comboCache.values()][0]?.body?.length,
+              }
+              out = result.html
+            }
+          }
         }
-        const result = rewriteIndex(html, { lite, hide: config.liteHide ?? LITE_HIDE })
-        if (!result.changed) {
-          warnLiteUnavailable(result.reason)
-          return html
+        // 固件：把 combo 那些预载/脚本删掉（否则同一批字节会被下载两遍 —— 一次由
+        // 预载，一次由固件的全量 POST），再装上 `loadBundle` 覆盖。
+        //
+        // 顺序不能反：先删重复的预载，再插固件脚本，否则 `dropDuplicatedLoads`
+        // 会连我们自己的东西一起扫（它只认 `plugins/??` 前缀，安全，但这个顺序更清楚）。
+        const dropped = dropDuplicatedLoads(out)
+        const injected = injectFirmwareClient(dropped.html, firmwareClientSource())
+        if (injected.changed) {
+          runtime.firmware = { removedLoads: dropped.removed }
+          return injected.html
         }
-        runtime.lite = {
-          ids: lite.ids,
-          removed: result.removed,
-          preloads: result.preloads,
-          // 压缩是**惰性**挂上的：这里只报「有没有武装」，不触发它。
-          compress: websocketPatch === undefined ? undefined : 'websocket',
-          rawBytes: comboCache.get([...comboCache.keys()][0])?.rawBytes,
-          wireBytes: [...comboCache.values()][0]?.body?.length,
-        }
-        return result.html
+        return out
       }),
     'tailscale-remote: lite index',
   )
