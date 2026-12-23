@@ -34,7 +34,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1104,30 +1104,6 @@ function createLiteController(scope, config, runtime) {
     const items = []
     const stale = []
     const seen = new Set()
-    // 客户端没有显式点名 chunk 时（冷启动那次全量请求），把当前图里各包**真实存在**的
-    // 包内 chunk 一起带回去：它们只有几十 KB，多出的字节远小于少 7 次往返的收益。
-    // 这样「冷启动」是真正的 1 个请求，而不是 1 次全量 + N 次按需。
-    const wantsChunks = body.ids.some((raw) => typeof raw === 'string' && raw.lastIndexOf('/') > 0 && CHUNK_FILE.test(raw.slice(raw.lastIndexOf('/') + 1)))
-    if (!wantsChunks) {
-      for (const id of [...revOf.keys()]) {
-        const main = clientModules.clientPath(id)
-        if (typeof main !== 'string') continue
-        let names = []
-        try {
-          names = (await readdir(dirname(main))).filter((fileName) => CHUNK_FILE.test(fileName) && fileName !== 'client.node.js' && !fileName.startsWith('client.node.')).sort()
-        } catch {
-          names = []
-        }
-        for (const fileName of names) {
-          const raw = `${id}/${fileName}`
-          if (seen.has(raw)) continue
-          const bytes = await readChunk(id, fileName)
-          if (bytes === undefined) continue
-          seen.add(raw)
-          items.push({ id, fileName, rev: revOf.get(id), body: composeComboBody([bytes]) })
-        }
-      }
-    }
     for (const raw of body.ids) {
       if (typeof raw !== 'string' || seen.has(raw)) continue
       seen.add(raw)
