@@ -367,16 +367,18 @@ const load=async(url)=>{
  if(chunk===undefined)return plainLoad(url)
  let code=await readChunk(chunk)
  if(typeof code!=='string'){
-  // 同一时刻被点名的 chunk（比如 react 那五个块会一起到）合并成**一次** POST：
-  // 各自发就是一个 chunk 一个往返。攒到下一个微任务再发，仍不拖后腿。
+  // 同一时刻被点名的 chunk（比如 react 那五个块会一起到）合并成**一次** POST。
+  // 必须用宏任务攒批（setTimeout 0），不能用 queueMicrotask：并发的 load() 各自要先
+  // await readChunk（微任务），微任务里就 flush 会把它们关在批次外面 —— 后加入的 chunk
+  // 永远发不出去，醒来读不到字节就回退网络。宏任务保证同一轮到达的都已入批。
   const key=chunk.id+'/'+chunk.fileName
   let batch=chunkBatch
   if(batch===null){
    batch=chunkBatch={wanted:new Set(),waiters:[]}
-   queueMicrotask(()=>{
-    const w=batch.wanted
-    request(w).then(()=>{for(const r of batch.waiters)r()},()=>{for(const r of batch.waiters)r()}).finally(()=>{chunkBatch=null})
-   })
+   setTimeout(()=>{
+    chunkBatch=null
+    request(batch.wanted).then(()=>{for(const r of batch.waiters)r()},()=>{for(const r of batch.waiters)r()})
+   },0)
   }
   batch.wanted.add(key)
   await new Promise((resolve)=>{batch.waiters.push(resolve)})

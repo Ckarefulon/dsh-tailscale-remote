@@ -430,6 +430,60 @@ test('内联客户端：同时点名的多个 chunk 合并成一次请求（不�
   ])
 })
 
+test('内联客户端：cache.match 有真实延迟时，并发 chunk 仍必须全部入批（queueMicrotask 会漏发）', async () => {
+  const shared = new Map()
+  const boot = {
+    release: { version: '9.9.9' },
+    entries: [{ id: '@deepseek-ai/dsh-client-ui-react', rev: 'r-react' }, { id: 'b', rev: 'r-b' }],
+    batches: [{ phase: 'application', url: 'plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x', rev: 'batch-x', entries: ['@deepseek-ai/dsh-client-ui-react', 'b'] }],
+  }
+  // 手工装一个「慢」环境：cache.match 延迟一个宏任务，模拟真实浏览器的异步。
+  const head = []
+  const calls = { fetch: 0, bodies: [] }
+  const slow = new Map(shared)
+  const document = {
+    createElement: () => ({ set textContent(v) { this._t = v }, set src(v) { this._s = v }, addEventListener() {}, remove() {} }),
+    head: { appendChild(el) { if (el._s !== undefined) head.push({ src: el._s }); else head.push({ inline: el._t }) } },
+  }
+  const caches = { open: async () => ({
+    match: async (k) => { await new Promise((r) => setTimeout(r, 0)); return slow.has(k) ? { text: async () => slow.get(k) } : undefined },
+    put: async (k, r) => { slow.set(k, await r.text()) },
+  }) }
+  const fetch = async (url, init) => {
+    calls.fetch += 1
+    const body = JSON.parse(init.body); calls.bodies.push(body)
+    const revFor = (id) => (boot.entries.find((r) => r.id === id) || {}).rev || `r-${id}`
+    const items = body.ids.map((raw) => {
+      const slash = raw.lastIndexOf('/'); const tail = slash > 0 ? raw.slice(slash + 1) : ''
+      if (slash > 0 && /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/.test(tail)) { const id = raw.slice(0, slash); return { id, fileName: tail, rev: revFor(id), body: `/*chunk:${raw}*/` } }
+      return { id: raw, rev: revFor(raw), body: `/*${raw}*/` }
+    })
+    const header = JSON.stringify({ version: FIRMWARE_VERSION, items: items.map((i) => ({ id: i.id, rev: i.rev, len: Buffer.byteLength(i.body), ...(i.fileName === undefined ? {} : { fileName: i.fileName }) })) })
+    return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(`${header}\n${items.map((i) => i.body).join('')}`).buffer }
+  }
+  const sandbox = { caches, document, fetch, __DSH_BOOT__: boot }
+  new Function('globalThis', 'caches', 'document', 'fetch', 'TextDecoder', 'Response', 'setTimeout', 'decodeURIComponent', firmwareClientSource())(
+    sandbox, caches, document, fetch, TextDecoder, class { constructor(b) { this._b = b } async text() { return this._b } }, setTimeout, decodeURIComponent,
+  )
+  await sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x')
+  const before = calls.fetch
+  const base = '@deepseek-ai/dsh-client-ui-react/'
+  await Promise.all([
+    sandbox.__DSH_TRANSPORT__.loadBundle(`plugins/${base}client.react.js?rev=r-react`),
+    sandbox.__DSH_TRANSPORT__.loadBundle(`plugins/${base}client.react-jsx-runtime.js?rev=r-react`),
+    sandbox.__DSH_TRANSPORT__.loadBundle(`plugins/${base}client.react-dom.js?rev=r-react`),
+    sandbox.__DSH_TRANSPORT__.loadBundle(`plugins/${base}client.react-dom-client.js?rev=r-react`),
+    sandbox.__DSH_TRANSPORT__.loadBundle(`plugins/${base}client.react-virtual.js?rev=r-react`),
+  ])
+  const sent = calls.bodies.slice(before).flatMap((b) => b.ids).sort()
+  assert.equal(calls.fetch - before, 1, '五个并发 chunk 只能发一个 POST')
+  assert.equal(sent.length, 5, '五个 chunk 必须全部发出（不能有任何一个漏发后回退网络）')
+  for (const name of ['react.js', 'react-jsx-runtime.js', 'react-dom.js', 'react-dom-client.js', 'react-virtual.js']) {
+    assert.ok(sent.includes(`${base}client.${name}`), `${name} 必须在同一个请求里`)
+  }
+  assert.equal(head.filter((h) => h.src !== undefined).length, 0, '不应回退到 <script src>')
+})
+
 test('内联客户端：不是 combo / 请求失败 / 帧坏掉时退回普通 <script src>', async () => {
   const shared = new Map()
   const env = makeSandbox(BOOT3, shared)
