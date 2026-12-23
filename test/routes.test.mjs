@@ -1118,6 +1118,30 @@ test('WebSocket 压缩：patch 之后 DSH 那条 WS 会协商 permessage-deflate
   assert.equal(typeof installWebSocketCompression, 'function')
 })
 
+test('WebSocket 压缩：DSH 自己配好的对象只提压缩档位，协商参数原样保留', () => {
+  const { strongerWsDeflateOptions } = internals
+  // DSH gateway 自己传的是 `{ zlibDeflateOptions: { level: 1 } }`。
+  const dsh = { zlibDeflateOptions: { level: 1 } }
+  const next = strongerWsDeflateOptions(dsh)
+  assert.equal(next.zlibDeflateOptions.level, 6, 'level 1 要提到 6（同一帧 123 KB → 100 KB）')
+  assert.equal(next.zlibDeflateOptions.memLevel, 9)
+  assert.equal(dsh.zlibDeflateOptions.level, 1, '不能就地改原对象（DSH 可能还引用着它）')
+  // 窗口、上下文接管、阈值等协商参数保持 DSH 的原值。
+  const custom = { threshold: 2048, serverNoContextTakeover: false, clientNoContextTakeover: false, zlibDeflateOptions: { level: 1, windowBits: 12 } }
+  const kept = strongerWsDeflateOptions(custom)
+  assert.equal(kept.threshold, 2048)
+  assert.equal(kept.serverNoContextTakeover, false)
+  assert.equal(kept.clientNoContextTakeover, false)
+  assert.equal(kept.zlibDeflateOptions.windowBits, 12)
+  assert.equal(kept.zlibDeflateOptions.level, 6)
+  // DSH 没开压缩（false）时仍由本插件打开，保持原来的保守默认值。
+  const enabled = strongerWsDeflateOptions(false)
+  assert.equal(enabled.threshold, 1024)
+  assert.equal(enabled.serverNoContextTakeover, true)
+  assert.equal(enabled.clientNoContextTakeover, true)
+  assert.equal(enabled.zlibDeflateOptions.level, 6)
+})
+
 test('WebSocket 压缩：已经在压的实例不被覆盖', () => {
   const proto = {
     handleUpgrade() {

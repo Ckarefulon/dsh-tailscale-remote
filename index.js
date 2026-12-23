@@ -688,6 +688,41 @@ function armWebSocketCompression(scope, config) {
 }
 
 /**
+ * 给 `ws` 的 `perMessageDeflate` 选项加强压缩档位（纯函数，便于单测）。
+ *
+ * 两种情况分开处理，避免动到 DSH 自己已经调好的协商参数：
+ *   - `false`（DSH 没开压缩，由本插件打开）：沿用本插件原来的保守默认值
+ *     （threshold 1024、双向 no-context-takeover），压缩档位取 6。
+ *   - 已是对象（DSH 的 gateway 自己配了 `{ zlibDeflateOptions: { level: 1 } }`）：**只**把
+ *     level 提到 6、memLevel 提到 9；窗口、上下文接管、阈值等原样保留（那些是协商参数，
+ *     改了会影响客户端能否解码或后续小帧的压缩率）。
+ *
+ * 实测（本机真会话快照 568,903 B）：level 1 → 123,029 B；level 6 → 100,624 B；level 9 → 99,764 B。
+ * 取 6 是因为它吃到了绝大部分收益，而 CPU 只比 level 1 多约一倍（level 9 只再多省 1%）。
+ * @param current - `this.options.perMessageDeflate` 的当前值。
+ * @returns 新的选项对象。
+ */
+export function strongerWsDeflateOptions(current) {
+  if (current !== null && typeof current === 'object') {
+    const zlibDeflateOptions = current.zlibDeflateOptions !== null && typeof current.zlibDeflateOptions === 'object' ? current.zlibDeflateOptions : {}
+    return {
+      ...current,
+      zlibDeflateOptions: {
+        ...zlibDeflateOptions,
+        level: 6,
+        memLevel: 9,
+      },
+    }
+  }
+  return {
+    threshold: 1024,
+    serverNoContextTakeover: true,
+    clientNoContextTakeover: true,
+    zlibDeflateOptions: { level: 6, memLevel: 9 },
+  }
+}
+
+/**
  * 拿到 **DSH 自己用的那一个** `ws` 模块。
  *
  * 为什么不能 `createRequire(import.meta.url)('ws')`：实测在 DSH 运行时里那是
@@ -762,16 +797,12 @@ function installWebSocketCompression(scope, config) {
 
   const original = proto.handleUpgrade
   const patched = function patchedHandleUpgrade(req, socket, head, callback) {
-    // 只在**服务端**补齐默认值；`ws` 自己的构造函数会把 `true` 规范化成 `{}`。
-    if (this.options !== undefined && this.options.perMessageDeflate === false) {
-      this.options.perMessageDeflate = {
-        // 阈值与窗口都取保守值：手机内存和 CPU 都有限，选太大的窗口反而拖慢首包。
-        threshold: 1024,
-        // 只压服务端 → 客户端的下行（会话事件几乎全在这个方向）；
-        // 客户端 → 服务端的输入很小，压它只白白多花 CPU。
-        serverNoContextTakeover: true,
-        clientNoContextTakeover: true,
-      }
+    // DSH 的 gateway 自己会传 `{ zlibDeflateOptions: { level: 1 } }`（它压 569 KB 的会话快照
+    // 到 123 KB 就停）；这里在真正建 socket **之前**把参数调到更省流量的档位。
+    // 实测同一帧：level 1 → 123,029 B，level 6 → 100,624 B（再省 18%），level 9 → 99,764 B。
+    // 只改压缩档位与阈值，不改协议/窗口/上下文接管（客户端怎么协商都仍然成立）。
+    if (this.options !== undefined) {
+      this.options.perMessageDeflate = strongerWsDeflateOptions(this.options.perMessageDeflate)
     }
     return original.call(this, req, socket, head, callback)
   }
@@ -2780,6 +2811,7 @@ export const internals = {
   createLiteController,
   installWebSocketCompression,
   armWebSocketCompression,
+  strongerWsDeflateOptions,
   freshRuntime,
   setup,
   teardown,

@@ -19,6 +19,16 @@ import { brotliCompressSync, constants } from 'node:zlib'
 /** 正文小于这个字节数就不值得自己压（压缩头开销可能比省下的还多）。 */
 export const DELIVERY_BROTLI_MIN_BYTES = 1024
 
+/**
+ * 可以走「条件请求（ETag/304）」的只读 RPC 端点（POST + JSON envelope）。
+ *
+ * 只列**纯读**方法：它们的结果只取决于请求参数与宿主当前状态，重放没有副作用。
+ * 不能把写操作（prompt / cancel / 设置修改）放进来 —— 304 会让调用方以为没执行。
+ * 服务端只把 `result.ok === true` 的响应标上 ETag，并只对 `result` 本身算哈希
+ * （envelope 里的 `rpcId` 每次调用都不同，不能参与哈希）。
+ */
+export const RPC_CONDITIONAL_PATHS = ['/api/session/list', '/api/session/projections']
+
 /** 可以被 brotli 的文本类 Content-Type（text/event-stream 刻意不在内）。 */
 const COMPRESSIBLE_TYPE = /^(?:text\/(?:javascript|css|html|plain|xml)|application\/(?:json|javascript|manifest\+json|xml)|image\/svg\+xml)(?:\s*;|$)/i
 
