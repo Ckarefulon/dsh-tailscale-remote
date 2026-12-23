@@ -62,6 +62,7 @@ import {
   injectFirmwareClient,
   parseBundleIds,
 } from './firmware.js'
+import { isIndexPath, optimizeRemoteResponse } from './delivery.js'
 
 /** 稳定插件名。 */
 export const name = 'dsh-tailscale-remote'
@@ -871,15 +872,21 @@ function markImmutable(response) {
   const original = response.writeHead
   response.writeHead = function writeHeadImmutable(statusCode, ...rest) {
     try {
-      const at = rest.findIndex((value) => value !== null && typeof value === 'object')
-      if (at === -1) {
-        if (!this.headersSent) this.setHeader('cache-control', IMMUTABLE_CACHE)
-      } else {
-        const headers = rest[at]
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === 'cache-control') delete headers[key]
+      // **只有真正成功的响应才能标 immutable**：404/403/5xx 不是内容哈希寻址的资源，
+      // 一旦把瞬时 404 标成一年不可变，浏览器会把「这个文件不存在」记一年 —— 以后补上
+      // 同名文件也永远拿不到（实测 /assets/nope-abcdef12.js 曾经 404 + immutable）。
+      const cacheable = statusCode === 200 || statusCode === 304
+      if (cacheable) {
+        const at = rest.findIndex((value) => value !== null && typeof value === 'object')
+        if (at === -1) {
+          if (!this.headersSent) this.setHeader('cache-control', IMMUTABLE_CACHE)
+        } else {
+          const headers = rest[at]
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'cache-control') delete headers[key]
+          }
+          headers['cache-control'] = IMMUTABLE_CACHE
         }
-        headers['cache-control'] = IMMUTABLE_CACHE
       }
     } catch {
       /* 头改不了就保持原样：不缓存顶多慢一点，绝不能因为这里抛错把请求弄坏 */
@@ -1371,20 +1378,32 @@ function createLiteController(scope, config, runtime) {
   // `res.writeHead` 套一层，只改 `/assets/<name>-<hash>.<ext>` 这类内容哈希路径。
   // 不自己发文件、不解析 dist 路径 —— 只改响应头，字节仍然由 DSH 原样返回。
   // 只对**本实例的 tailnet authority** 生效，localhost / 桌面端完全不受影响。
+  //
+  // 同一处还给远端响应装上投递优化（见 delivery.js）：index 走强 ETag + 条件请求，
+  // 文本类响应在客户端接受 br 时改用 brotli q5；本地 / 桌面端不经过这条路。
+  const deliveryCache = new Map()
   scope.effect(
     () =>
       scope.on('webserver/request', async (request, response, next) => {
         try {
           const authority = runtime.state?.authority
           const host = request?.headers?.host
-          if (
+          // Host 头大小写不敏感；先归一化再比，否则大写 Host 会失配、退回 no-cache。
+          const sameHost =
             typeof authority === 'string' &&
             authority !== '' &&
-            host === authority &&
-            (request.method === 'GET' || request.method === 'HEAD')
-          ) {
+            typeof host === 'string' &&
+            host !== '' &&
+            host.toLowerCase() === authority.toLowerCase()
+          if (sameHost && (request.method === 'GET' || request.method === 'HEAD')) {
             const target = new URL(request.url ?? '/', 'http://dsh.invalid')
             if (isHashedShellAsset(target.pathname)) markImmutable(response)
+            // 投递优化（index 条件请求 + 文本响应 brotli）：只作用于远端 authority，
+            // 本地 / 桌面端完全不经过这里。是否真的生效由 writeHead 时的状态码与类型决定。
+            optimizeRemoteResponse(request, response, {
+              index: isIndexPath(target.pathname),
+              compressCache: deliveryCache,
+            })
           }
         } catch {
           /* 任何意外都不能挡住这条请求：不缓存顶多慢一点，绝不能 500 */

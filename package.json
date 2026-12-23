@@ -47,6 +47,7 @@
     "index.js",
     "lite.js",
     "firmware.js",
+    "delivery.js",
     "client/client.js",
     "cordis.patch.yml",
     "README.md",
@@ -54,7 +55,7 @@
     "locale/*.json"
   ],
   "scripts": {
-    "test": "node --test test/classify.test.mjs test/teardown.test.mjs test/routes.test.mjs test/client.test.mjs test/lite.test.mjs test/notify.test.mjs test/firmware.test.mjs"
+    "test": "node --test test/classify.test.mjs test/teardown.test.mjs test/routes.test.mjs test/client.test.mjs test/lite.test.mjs test/notify.test.mjs test/firmware.test.mjs test/delivery.test.mjs"
   },
   "engines": {
     "node": ">=20"
