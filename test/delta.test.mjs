@@ -155,6 +155,15 @@ test('delta：control baseline 的补丁与还原逐字节一致（新增/更新
   assert.equal(JSON.stringify(applyControlPatch(base, same)), JSON.stringify(base))
 })
 
+test('delta：哈希是规范化的（对象键顺序无关）；内容一变哈希就变', () => {
+  const a = hashSnapshotText(JSON.stringify({ b: 1, a: { y: [1, 2], x: 'k' } }))
+  const b = hashSnapshotText(JSON.stringify({ a: { x: 'k', y: [1, 2] }, b: 1 }))
+  assert.equal(a, b, '对象键插入顺序不同但语义相同，哈希必须相同')
+  assert.notEqual(a, hashSnapshotText(JSON.stringify({ b: 1, a: { y: [2, 1], x: 'k' } })), '数组顺序不同 → 哈希不同')
+  assert.notEqual(a, hashSnapshotText(JSON.stringify({ b: 2, a: { y: [1, 2], x: 'k' } })), '值不同 → 哈希不同')
+  assert.equal(hashSnapshotText('not json'), undefined)
+})
+
 test('delta：deltaTargetOf 只认快照与基线，流式增量帧不做差', () => {
   assert.deepEqual(deltaTargetOf({ type: 'snapshot', header: { id: 's1' }, records: [] }), { key: 'follow:s1', kind: 'follow' })
   assert.deepEqual(deltaTargetOf({ type: 'baseline', value: { projections: {} } }), { key: 'control', kind: 'control' })
@@ -717,6 +726,25 @@ test('内联客户端转发 open / error / close / once 事件（DSH 用 addEven
   assert.deepEqual(raw.sent, ['hello'])
   ws.close(1000, 'bye')
   assert.equal(raw.readyState, 3)
+})
+
+test('内联客户端：快照后面紧跟的实时增量帧必须排队，先交付快照再交付增量（顺序不乱）', async () => {
+  const { sandbox, sockets } = makeClientSandbox()
+  const ws = sandbox.__DSH_TRANSPORT__.createWebSocket('wss://host.ts.net/api/remote.mux')
+  const raw = sockets[0]
+  const order = []
+  ws.addEventListener('message', (ev) => {
+    const parsed = JSON.parse(ev.data)
+    if (parsed.value && parsed.value.type === 'snapshot') order.push('snapshot')
+    else if (parsed.value && parsed.value.type === 'entry') order.push('entry')
+  })
+  const snap = makeFollow([record('hello')])
+  // 同一 tick 内到达：大快照（要异步算哈希/落盘）后立刻跟一条实时增量。
+  raw.receive(itemFrame(snap, 's1'))
+  raw.receive(itemFrame({ type: 'entry', entry: record('live') }, 's1'))
+  raw.receive(itemFrame({ type: 'projection', sessionId: 's', seq: 1, changes: [] }, 's1'))
+  await sleep(80)
+  assert.deepEqual(order, ['snapshot', 'entry'], '快照必须先于紧随其后的增量交付')
 })
 
 test('内联客户端：收到的 ack/miss 等控制帧不会漏给 DSH；消息监听可移除', async () => {

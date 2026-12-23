@@ -48,9 +48,42 @@ const MAX_ANNOUNCED_BASES = 64
 const MAX_ANNOUNCE_PARAM_CHARS = 12 * 1024
 const HASH_RE = /^[0-9a-f]{16}$/
 
-/** 一份快照文本的内容哈希（sha256 前 16 个十六进制字符 = 64 bit，足够做 base 身份）。 */
+/**
+ * 规范化 JSON：对象键按字典序递归排序，数组保持顺序，等价于 JSON.stringify 对值语义的规范化表示。
+ * 两端用它算哈希 —— 这样即使对象键的插入顺序不同（例如 projections 里会话块的排列顺序变了），
+ * 语义相同的快照仍然得到同一个 hash，不会误判成「还原结果不对」而触发 miss。
+ */
+export function canonicalJson(value) {
+  if (value === null) return 'null'
+  const kind = typeof value
+  if (kind === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null'
+  if (kind === 'string') return JSON.stringify(value)
+  if (kind === 'boolean') return value ? 'true' : 'false'
+  if (kind !== 'object') return 'null'
+  if (Array.isArray(value)) {
+    const items = []
+    for (const item of value) items.push(item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonicalJson(item))
+    return `[${items.join(',')}]`
+  }
+  const parts = []
+  for (const key of Object.keys(value).sort()) {
+    const item = value[key]
+    if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(item)}`)
+  }
+  return `{${parts.join(',')}}`
+}
+
+/** 一份快照文本的内容哈希（解析后规范化再 sha256，取前 16 个十六进制字符 = 64 bit）。 */
 export function hashSnapshotText(text) {
-  return createHash('sha256').update(text).digest('hex').slice(0, 16)
+  if (typeof text !== 'string') return undefined
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  return createHash('sha256').update(canonicalJson(parsed)).digest('hex').slice(0, 16)
 }
 
 /**
@@ -465,8 +498,36 @@ function deltaClientMain(C) {
   if (typeof g.caches === 'undefined' || typeof g.caches.open !== 'function') return
   if (typeof g.crypto === 'undefined' || !g.crypto.subtle || typeof g.crypto.subtle.digest !== 'function') return
   const enc = new TextEncoder()
+  // 与宿主 `canonicalJson` 同口径：对象键按字典序递归排序、数组保持顺序。两端必须一致。
+  const canonical = (value) => {
+    if (value === null) return 'null'
+    const kind = typeof value
+    if (kind === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null'
+    if (kind === 'string') return JSON.stringify(value)
+    if (kind === 'boolean') return value ? 'true' : 'false'
+    if (kind !== 'object') return 'null'
+    if (Array.isArray(value)) {
+      const items = []
+      for (const item of value) items.push(item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonical(item))
+      return '[' + items.join(',') + ']'
+    }
+    const parts = []
+    for (const key of Object.keys(value).sort()) {
+      const item = value[key]
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue
+      parts.push(JSON.stringify(key) + ':' + canonical(item))
+    }
+    return '{' + parts.join(',') + '}'
+  }
+  // 对已解析的值直接算：先 JSON.stringify 再 JSON.parse 会丢掉 undefined 行为差异，这里直接用 parse 后的值。
   const hashText = async (text) => {
-    const buf = await g.crypto.subtle.digest('SHA-256', enc.encode(text))
+    let value
+    try {
+      value = JSON.parse(text)
+    } catch (_e) {
+      return undefined
+    }
+    const buf = await g.crypto.subtle.digest('SHA-256', enc.encode(canonical(value)))
     const bytes = new Uint8Array(buf)
     let hex = ''
     for (let i = 0; i < 8; i++) hex += bytes[i].toString(16).padStart(2, '0')
@@ -705,6 +766,9 @@ function deltaClientMain(C) {
       deliver(text)
     }
     let chain = Promise.resolve()
+    // 串行链里还没做完的帧数：只要有一帧在做异步还原/落盘，后面所有帧都必须排队，不能插队同步交付
+    // （否则快照还在算哈希时，紧随其后的实时增量帧会先到 DSH，打乱「首帧必须是快照」的顺序）。
+    let pending = 0
     raw.addEventListener('message', (event) => {
       const data = event.data
       if (typeof data !== 'string') {
@@ -712,17 +776,25 @@ function deltaClientMain(C) {
         return
       }
       // 廉价预筛：只有可能做差的帧（快照/基线，或宿主发来的差分帧本身）才进异步串行链；
-      // 其它帧（包括所有实时增量）直接同步交付，不改变它们的时序。
+      // 其它帧（包括所有实时增量）在没有待处理帧时直接同步交付，不改变它们的时序。
       const maybeDelta =
         data.length >= 32 &&
         (data.indexOf('"type":"snapshot"') >= 0 ||
           data.indexOf('"type":"baseline"') >= 0 ||
           data.indexOf('"type":"' + C.frameType + '"') >= 0)
-      if (!maybeDelta && awaiting.size === 0) {
+      if (!maybeDelta && pending === 0 && awaiting.size === 0) {
         deliver(data)
         return
       }
-      chain = chain.then(() => handleText(data), () => handleText(data))
+      pending += 1
+      chain = chain.then(() => handleText(data), () => handleText(data)).then(
+        () => {
+          pending -= 1
+        },
+        () => {
+          pending -= 1
+        },
+      )
     })
     // 连接对象的完整事件面（DSH 用 addEventListener + {once:true}；也会用 removeEventListener 解绑）。
     let closed = false
