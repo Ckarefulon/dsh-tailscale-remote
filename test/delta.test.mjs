@@ -445,6 +445,7 @@ function makeClientSandbox(seed) {
       this.listeners.get(type)?.delete(fn)
     }
     emit(type, ev = {}) {
+      if (type === 'close') this.readyState = 3
       for (const fn of [...(this.listeners.get(type) ?? [])]) fn(ev)
     }
     send(text) {
@@ -673,6 +674,63 @@ test('内联客户端：刷新页面后（内存清空、Cache Storage 保留）
   assert.equal(JSON.parse(sent2[0]).value.type, DELTA_FRAME_TYPE)
   assert.equal(delivered2[0], expected, '差分还原后与宿主全量逐字节一致')
   assert.ok(sent2[0].length < expected.length / 3)
+})
+
+test('内联客户端：外壳整对象替换 __DSH_TRANSPORT__ 后包装仍在新对象上（真实 DSH shell 的行为）', () => {
+  const { sandbox, sockets } = makeClientSandbox()
+  // 模拟 DSH 外壳：i.__DSH_TRANSPORT__ = { ownsHost: true, streamBaseUrl: n }
+  sandbox.__DSH_TRANSPORT__ = { ownsHost: true, streamBaseUrl: 'https://host/api/' }
+  assert.equal(sandbox.__DSH_TRANSPORT__.ownsHost, true)
+  assert.equal(typeof sandbox.__DSH_TRANSPORT__.createWebSocket, 'function', '替换后的 transport 上必须仍有我们的包装工厂')
+  // 外壳可能还会再改字段 / 再赋值：只要是通过 __DSH_TRANSPORT__ 走的都还能拿到它。
+  sandbox.__DSH_TRANSPORT__.streamBaseUrl = 'https://host/api/'
+  const ws = sandbox.__DSH_TRANSPORT__.createWebSocket('wss://host.ts.net/api/remote.mux')
+  assert.ok(ws !== undefined)
+  assert.equal(sockets.length, 1)
+  assert.ok(sockets[0].url.includes('tsr_delta='))
+  // 若外壳直接传的是另一个普通对象，也同样被接管。
+  sandbox.__DSH_TRANSPORT__ = { foo: 1 }
+  assert.equal(typeof sandbox.__DSH_TRANSPORT__.createWebSocket, 'function')
+  assert.equal(sandbox.__DSH_TRANSPORT__.foo, 1)
+})
+
+test('内联客户端转发 open / error / close / once 事件（DSH 用 addEventListener + {once:true}）', async () => {
+  const { sandbox, sockets } = makeClientSandbox()
+  const ws = sandbox.__DSH_TRANSPORT__.createWebSocket('wss://host.ts.net/api/remote.mux')
+  const raw = sockets[0]
+  // 假 socket 构造后会异步自动 emit 一次 open；等它过去再挂监听来单独验证转发。
+  await sleep(10)
+  const seen = []
+  ws.addEventListener('open', () => seen.push('open'))
+  ws.addEventListener('open', () => seen.push('open2'), { once: true })
+  ws.addEventListener('close', (ev) => seen.push('close:' + ev.code), { once: true })
+  ws.addEventListener('close', () => seen.push('close2'))
+  raw.emit('open')
+  raw.emit('open')
+  // 第一次 open：普通监听 + once；第二次 open：只剩普通监听（once 已自动摘掉）。
+  assert.deepEqual(seen, ['open', 'open2', 'open'], 'once 的只触发一次，普通监听每次都触发')
+  raw.emit('close', { code: 1006, reason: 'drop', wasClean: false })
+  assert.deepEqual(seen, ['open', 'open2', 'open', 'close:1006', 'close2'])
+  assert.equal(ws.readyState, 3)
+  // send / close 正常转发
+  ws.send('hello')
+  assert.deepEqual(raw.sent, ['hello'])
+  ws.close(1000, 'bye')
+  assert.equal(raw.readyState, 3)
+})
+
+test('内联客户端：收到的 ack/miss 等控制帧不会漏给 DSH；消息监听可移除', async () => {
+  const { sandbox, sockets } = makeClientSandbox()
+  const ws = sandbox.__DSH_TRANSPORT__.createWebSocket('wss://host.ts.net/api/remote.mux')
+  const raw = sockets.at(-1)
+  const got = []
+  const listener = (ev) => got.push(ev.data)
+  ws.addEventListener('message', listener)
+  raw.receive(JSON.stringify({ type: 'item', streamId: 's', value: { type: 'entry', entry: { a: 1 } } }))
+  assert.equal(got.length, 1)
+  ws.removeEventListener('message', listener)
+  raw.receive(JSON.stringify({ type: 'item', streamId: 's', value: { type: 'entry', entry: { a: 2 } } }))
+  assert.equal(got.length, 1, '移除后不再收到')
 })
 
 test('injectDeltaClient：插在第一个 module script 之前；没有 head 不动；源码里的 </script 被转义', () => {

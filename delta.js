@@ -633,7 +633,8 @@ function deltaClientMain(C) {
     const messageListeners = new Map()
     const awaiting = new Map() // streamId -> buffered texts awaiting full resend
     const deliver = (data) => {
-      for (const fn of messageListeners.values()) {
+      for (const [fn, once] of [...messageListeners]) {
+        if (once) messageListeners.delete(fn)
         try {
           fn({ data })
         } catch (_e) {}
@@ -723,6 +724,27 @@ function deltaClientMain(C) {
       }
       chain = chain.then(() => handleText(data), () => handleText(data))
     })
+    // 连接对象的完整事件面（DSH 用 addEventListener + {once:true}；也会用 removeEventListener 解绑）。
+    let closed = false
+    const eventListeners = new Map()
+    const emit = (type, event) => {
+      const fns = [...(eventListeners.get(type) ?? [])]
+      if (type === 'close') eventListeners.delete(type)
+      for (const fn of fns) {
+        try {
+          fn(event)
+        } catch (_e) {}
+      }
+    }
+    const rawOnOpen = () => emit('open', { type: 'open' })
+    const rawOnError = (event) => emit('error', { type: 'error', error: event?.error })
+    const rawOnClose = (event) => {
+      closed = true
+      emit('close', { type: 'close', code: event?.code, reason: event?.reason, wasClean: event?.wasClean })
+    }
+    raw.addEventListener('open', rawOnOpen)
+    raw.addEventListener('error', rawOnError)
+    raw.addEventListener('close', rawOnClose)
     return {
       get readyState() {
         return raw.readyState
@@ -733,30 +755,100 @@ function deltaClientMain(C) {
       get url() {
         return raw.url
       },
+      get protocol() {
+        return raw.protocol
+      },
+      get extensions() {
+        return raw.extensions
+      },
+      get binaryType() {
+        return raw.binaryType
+      },
+      set binaryType(value) {
+        try {
+          raw.binaryType = value
+        } catch (_e) {}
+      },
       addEventListener(type, fn, opts) {
         if (type === 'message') {
-          messageListeners.set(fn, fn)
+          if (typeof fn !== 'function') return
+          messageListeners.set(fn, opts !== null && typeof opts === 'object' && opts.once === true)
           return
         }
-        raw.addEventListener(type, fn, opts)
+        if (typeof fn !== 'function') return
+        const options = opts !== null && typeof opts === 'object' ? opts : {}
+        if (options.once === true) {
+          const once = (event) => {
+            eventListeners.get(type)?.delete(once)
+            try {
+              fn(event)
+            } catch (_e) {}
+          }
+          once.__fn = fn
+          if (!eventListeners.has(type)) eventListeners.set(type, new Set())
+          eventListeners.get(type).add(once)
+          return
+        }
+        if (!eventListeners.has(type)) eventListeners.set(type, new Set())
+        eventListeners.get(type).add(fn)
       },
-      removeEventListener(type, fn, opts) {
+      removeEventListener(type, fn) {
         if (type === 'message') {
           messageListeners.delete(fn)
           return
         }
-        raw.removeEventListener(type, fn, opts)
+        const set = eventListeners.get(type)
+        if (set === undefined) return
+        set.delete(fn)
+        for (const listener of [...set]) if (listener.__fn === fn) set.delete(listener)
       },
       send(data) {
         raw.send(data)
       },
       close(code, reason) {
-        raw.close(code, reason)
+        if (closed) return
+        try {
+          raw.close(code, reason)
+        } catch (_e) {}
       },
     }
   }
-  const transport = g.__DSH_TRANSPORT__ || (g.__DSH_TRANSPORT__ = {})
-  if (typeof transport.createWebSocket !== 'function') transport.createWebSocket = connect
+  // DSH 的 Web 外壳在我们注入之后会**整对象替换** `globalThis.__DSH_TRANSPORT__ = { ownsHost, streamBaseUrl }`
+  // （见 shell：`i.__DSH_TRANSPORT__={ownsHost:!0,streamBaseUrl:n}`），connection 插件随后才读它。
+  // 所以不能只在当前对象上挂 createWebSocket：用访问器接管这个全局，每次被赋值时都把工厂挂到新对象上，
+  // 否则外壳一赋值我们的包装就丢了，差量客户端收不到任何帧。
+  const install = (transport) => {
+    if (transport !== null && (typeof transport === 'object' || typeof transport === 'function')) {
+      if (typeof transport.createWebSocket !== 'function') {
+        try {
+          transport.createWebSocket = connect
+        } catch (_e) {}
+      }
+    }
+    return transport
+  }
+  let current = g.__DSH_TRANSPORT__
+  install(current)
+  try {
+    Object.defineProperty(g, '__DSH_TRANSPORT__', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return current
+      },
+      set(value) {
+        current = install(value)
+      },
+    })
+  } catch (_e) {
+    if (current === undefined) {
+      current = {}
+      try {
+        g.__DSH_TRANSPORT__ = current
+      } catch (_e2) {}
+    }
+    install(current)
+  }
   g[C.marker] = C.version
 }
 
