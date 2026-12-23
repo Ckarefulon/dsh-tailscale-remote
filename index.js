@@ -1007,6 +1007,31 @@ function createLiteController(scope, config, runtime) {
   }
 
   /**
+   * 压好一帧固件正文，并按「正文哈希 + 编码」缓存。
+   *
+   * 为什么要自己压而不是交给 webserver：webserver 的 compression 只看媒体类型，
+   * 二进制/未知类型直接放行；而这一帧冷启动时是几 MB 的脚本正文 —— 不压就成了
+   * 「拆开反而变慢」。而且**整帧连续压**比原来 4 条各自压更容易吃到重复片段。
+   *
+   * 为什么要缓存：brotli q5 压几 MB 要 0.1–0.5 s，冷启动后同一份字节会被反复请求
+   * （firmware 全量 POST 一次、之后每个新设备一次），不该每次都重算。
+   * 键用**正文哈希**而不是 id 列表：id 一样但字节变了（运行期改了包）也必须重算。
+   * @param frame - `frameFirmwareResponse` 的产物。
+   * @param acceptEncoding - 客户端的 `Accept-Encoding`。
+   * @returns `{ body, encoding }`。
+   */
+  const encodeFrame = (frame, acceptEncoding) => {
+    const digest = createHash('sha1').update(frame).digest('hex').slice(0, 16)
+    const key = `firmware|${digest}|${String(acceptEncoding ?? '')}`
+    const cached = comboCache.get(key)
+    if (cached !== undefined) return cached
+    const encoded = encodeComboBody(frame, acceptEncoding)
+    const record = { ...encoded, rawBytes: frame.length }
+    comboCache.set(key, record)
+    return record
+  }
+
+  /**
    * 固件请求：`POST /remote-firmware/load`，正文 `{ release, ids: [id...] }`。
    *
    * 这是「只传增量」的落点。客户端把**缺的** id 一次报上来（一个请求，一次往返），
@@ -1060,13 +1085,20 @@ function createLiteController(scope, config, runtime) {
       items.push({ id: raw, rev, body: composeComboBody([bytes]) })
     }
     const frame = frameFirmwareResponse(items, { stale })
+    // **必须自己压**：webserver 的 compression 只压「可压缩的媒体类型」，而
+    // `application/octet-stream` 不在其中；不压的话这一次全量 POST 是约 6 MB 原文，
+    // 比原来 4 条合并请求（gzip 后共 4.49 MB）还差 —— 那就成了「拆开反而变慢」。
+    // 一段连续流比 4 段各自压更容易吃到重复，实测通常还更省。
+    const encoded = encodeFrame(frame, req.headers['accept-encoding'])
     res.writeHead(200, {
-      'content-type': 'application/octet-stream',
-      // 内容本身按 id@rev 寻址，这条响应不必被任何缓存保存。
+      'content-type': 'text/javascript; charset=utf-8',
+      // 字节本身按 id@rev 寻址；这条响应不含任何「下次别再要」的语义，别让中间层存。
       'cache-control': 'no-store',
+      ...(encoded.encoding === undefined ? {} : { 'content-encoding': encoded.encoding }),
+      // 别让 webserver 的 compression 再套一层（它看到 Content-Encoding 会跳过）。
       vary: 'Accept-Encoding',
     })
-    res.end(frame)
+    res.end(req.method === 'HEAD' ? undefined : encoded.body)
   }
 
   // 固件取件路由。注册成独立前缀，与 `/plugins`、`/remote-lite-plugins` 都不冲突。
@@ -1077,10 +1109,13 @@ function createLiteController(scope, config, runtime) {
         path: FIRMWARE_ROUTE,
         handler: (req, res) =>
           serveFirmware(req, res).catch((error) => {
-            logger.warn(`tailscale-remote: 固件请求处理失败：${String(error?.message ?? error)}`)
+            const detail = String(error?.message ?? error)
+            logger.warn(`tailscale-remote: 固件请求处理失败：${detail}`)
             if (!res.headersSent) {
-              res.writeHead(500, { 'cache-control': 'no-store' })
-              res.end()
+              // 把原因写进响应体：这条路径只对**已认证的远程页面**开放，出错时一句原文
+              // 比一个空 500 有用得多（手机上没有任何别的排查手段）。
+              res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+              res.end(detail)
             }
           }),
       }),

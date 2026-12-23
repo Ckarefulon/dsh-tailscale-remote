@@ -286,10 +286,18 @@ g[C.marker]=C.version
 }
 
 /**
- * 从 index.html 里把「哪些 combo 预载/脚本要删掉」找出来。
+ * 从 index.html 里删掉「会被固件重复下载」的 combo 预载。
  *
- * 固件装上之后，模块字节不再从这些 URL 取（第一次执行 `loadBundle` 就是一次全量
- * POST），所以留着它们只会**重复下载两遍**。这里返回被删掉的标签数量。
+ * 只删 `<link rel="preload" as="script">` 那几条 application 预载：它们的作用只是让浏览器
+ * 提前下载整条 combo，而固件装上之后模块字节走 `/remote-firmware/load`（一次全量 POST），
+ * 留着只会**把同一批字节下两遍**。
+ *
+ * **绝不能删 bootstrap 那个 `<script src="plugins/??…client-modules…">`**：
+ * 模块系统本身要靠它执行、把 registration 塞进 `pendingQueue`，HTML 里那段内联队列脚本的
+ * `create()` 会 `pendingQueue.findIndex(...)`，找不到就直接抛
+ * `client-modules: HTML did not preload …/client.js` —— 整页白屏。它也不能走 `loadBundle`：
+ * `loadBundle` 正是这个模块建立之后才存在的东西（自举的鸡生蛋）。它是 parser-blocking 的
+ * 12 KB，本来就走 HTTP 缓存，留着不亏。
  * @param html - 已经过精简改写的 index.html。
  * @returns `{ html, removed }`。
  */
@@ -298,20 +306,12 @@ export function dropDuplicatedLoads(html) {
   let removed = 0
   const out = html.replace(
     /<link rel="preload" as="script" href="(?:\.\/)?(?:plugins|remote-lite-plugins)\/\?\?[^"]*">/g,
-    (match) => {
+    () => {
       removed += 1
       return ''
     },
   )
-  // bootstrap 那个 `<script src>`：模块系统本身也走 loadBundle，所以一样是重复下载。
-  const final = out.replace(
-    /<script src="(?:\.\/)?(?:plugins|remote-lite-plugins)\/\?\?[^"]*"><\/script>/g,
-    (match) => {
-      removed += 1
-      return ''
-    },
-  )
-  return { html: final, removed }
+  return { html: out, removed }
 }
 
 /**

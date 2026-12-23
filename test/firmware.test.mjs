@@ -108,12 +108,16 @@ const INDEX = [
   '</head><body><div id="root"></div></body></html>',
 ].join('\n')
 
-test('dropDuplicatedLoads：删掉会被固件重复下载的 combo 预载与 bootstrap 脚本', () => {
+test('dropDuplicatedLoads：只删会被固件重复下载的 combo 预载', () => {
   const { html, removed } = dropDuplicatedLoads(INDEX)
-  assert.equal(removed, 3, '两条 preload + 一个 bootstrap script')
+  assert.equal(removed, 2, '两条 application 预载')
   assert.ok(!html.includes('plugins/??a/client.js,b/client.js'))
   assert.ok(!html.includes('remote-lite-plugins/??'))
-  assert.ok(!html.includes('<script src="plugins/??'))
+  // bootstrap 那个 <script src> **必须留着**：模块系统自举靠它进 pendingQueue。
+  assert.ok(
+    html.includes('<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=b"></script>'),
+    '删了它页面直接白屏（HTML did not preload …/client.js）',
+  )
   // 别的都原样保留：__DSH_BOOT__、module script 一个字都不能动。
   assert.ok(html.includes('globalThis["__DSH_BOOT__"]'))
   assert.ok(html.includes('<script type="module" crossorigin src="./assets/index-XXXX.js">'))

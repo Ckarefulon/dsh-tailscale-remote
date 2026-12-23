@@ -716,9 +716,9 @@ test('控制器：开关关掉时不裁图，但固件仍然装上（只传增�
   // 固件必须装上：它是「按模块存本地」的那一层，与精简无关。
   assert.ok(out.includes('data-dsh-tailscale-remote-firmware'))
   assert.ok(out.includes('__DSH_TAILSCALE_REMOTE_FIRMWARE__'))
-  // 重复的 combo 预载/脚本要被删掉（否则同一批字节下载两遍）。
+  // 重复的 combo 预载要被删掉（否则同一批字节下载两遍）；bootstrap 那个 <script src> 必须留着。
   assert.ok(!out.includes('<link rel="preload" as="script" href="plugins/??'))
-  assert.ok(!out.includes('<script src="plugins/??'))
+  assert.ok(out.includes('<script src="plugins/??'), 'bootstrap 脚本不能删，删了白屏')
 })
 
 test('控制器：开关打开时真的改写，并把结果记进 runtime 供状态端点观察', () => {
