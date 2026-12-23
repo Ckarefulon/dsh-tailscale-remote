@@ -73,7 +73,12 @@ dsh plugin --profile <profile> add -w /path/to/dsh-tailscale-remote
    对外文本响应启用 brotli（q5），index 带强 ETag（匹配 `If-None-Match` 时 304 零正文）。
 7. **WebSocket 压缩加强 + 出站做差**（见「出站做差」一节）：DSH gateway 自己配的
    deflate level 1 调到 level 6（只改档位，不动协商字段）；`session/follow` 快照与
-   `session/control` 基线在远端已有上一份时只发补丁，客户端还原成完整原始帧交给 DSH。
+   `session/control` 基线在远端已有上一份时只发补丁（v2：投影按**键**级差分，只带 `tokenUsage`、
+   `modelSelection` 等真正变化的键），`workspace/follow` 基线也纳入；客户端还原成完整原始帧交给 DSH。
+8. **只读 RPC 条件缓存 + 值级差分**（见「只读 RPC」一节，`rpc-cache.js`）：每次请求宿主仍真实执行，
+   结果没变只回 74 字节确认帧，结果变了回值级补丁（`session/list` 改一个会话 1.4 KB 而不是 282 KB），
+   首次/失配回全量；覆盖 `session/list`、`models/catalog`、`session/projections`、`account/*` 等，
+   写操作一律直通；大响应走 brotli。
 
 退出时：只回滚**本次运行自己做过的事**——撤掉 7259 的路由、移除信任项；只有 tailscale
 本来就是关着、由 DSH 拉起来的情况下才 `tailscale down`。
@@ -263,8 +268,9 @@ DSH 的 Web 首屏会把插件图里**每一个**客户端包 preload 下来，�
 
 | 流 | 宿主每次重发的内容 | 原文 | 压缩后（旧） |
 | --- | --- | --- | --- |
-| `session/follow` | 打开一个会话时的完整快照（346 条事件记录，50 条 assistant/message 占 33 万字节） | 569 KB | 123 KB |
-| `session/control` | 所有会话的 projections 基线（`type:'baseline'`） | ~19 KB | ~8 KB |
+| `session/follow` | 打开一个会话时的完整快照（364 条事件记录，46 条 assistant/message 占 ~65 万字节） | 1.23 MB | ~170 KB |
+| `session/control` | 所有会话的 projections 基线（`type:'baseline'`） | ~2.8 KB（总会话数而定） | ~2 KB |
+| `workspace/follow` | 工作区列表 + 归档/置顶会话 id | ~24 KB | ~4 KB |
 
 这些字节 90% 以上是上次已经发过的。本插件在**发往远端的路上**做差：
 
@@ -295,6 +301,57 @@ DSH 的 Web 首屏会把插件图里**每一个**客户端包 preload 下来，�
 实测（真宿主抓到的帧 + 真 `ws` 服务器 + 真实内联脚本）：冷启动 `control` 14,151 B、`follow`
 529,127 B 全量送达；同一设备重连时两份都命中差分，整条连接上发出的文本从 543 KB 降到几百字节，
 客户端还原后与宿主原始全量**逐字节一致**；实时增量帧（`projection` / `entry`）原样透传。
+
+v2 起补丁更细（`delta.js` 的 `diffProjectionsPatch` / `diffValue`）：
+
+- follow 快照的 `projections` 不再整块重发，而是按投影键比较：只有 `tokenUsage`、`modelSelection`、
+  `title` 这些真的变了的键才进补丁；`imageLimits` 等没变的键一个字节都不带。control 基线对每个
+  会话块也做同样的键级比较（既不是整份 baseline，也不是整个会话块）。
+- 另外把两处频繁重发也纳入做差：`workspace/follow` 的基线（工作区列表 + 225 个归档会话 id，
+  约 24 KB；实际只改一个标题 + 移一个会话时补丁约 5.5 KB）走通用 JSON 值补丁
+  （对象按 key、数组裁剪公共前后缀）。
+- 协议版本升到 2，老缓存库自然作废（第一次仍是全量，随后 ack 恢复做差）。
+
+实测（同一份 1.23 MB 真实 follow 快照 + 2.8 KB control + 24 KB workspace）：冷启动三份全量
+（1,257 KB）→ 刷新/重连且数据前进（追加一条消息、`tokenUsage` / `modelSelection` 变化、基线
+`sessionStats` 变化、工作区改名+移会话）时线上只发 `tsr-delta` 1.5 KB / 0.5 KB / 5.5 KB
+（总计 7.5 KB），客户端还原后与宿主当前全量**逐字节一致**（`V2 REPLAY: PASS`）。
+
+### 只读 RPC：条件缓存 + 值级差分（模型选择、token 计数、账户信息、会话列表…）
+
+WebSocket 做差只覆盖流；模型选择器、设置页、账号面板、侧边栏会话列表走的是 HTTP POST JSON RPC，
+它们在重连、切页、打开模型列表时会**反复请求同一份结果**。这些也一并处理（`rpc-cache.js`）：
+
+- **宿主每次仍然真的执行这个 RPC**，所以账号、会话、模型有任何变化结果立刻是新的；缓存只决定
+  「响应怎么编码」，不改变「结果是什么」。
+- 只对白名单里的**纯读**端点生效：`session/list`（273 KB / 37 KB gzip）、`models/catalog`（8 KB，
+  17 个 provider 的模型清单）、`session/projections`、`account/getState`、`account/getProfile`、
+  `account/getBalance`、`credentials/describe`。写操作（`session/rename`、`settings/update` 等）
+  永远原样直通；`settings/describe` 因含每次新生成的 schema uid（结果不稳定）刻意不收。
+- 宿主对成功的 `result` 做规范化 sha256 短 tag（`x-tsr-tag` 响应头）。客户端下次请求带
+  `x-tsr-base: <上次的 tag>`：
+  - 结果没变 → 只回一个 **74 字节**的 `{"type":"tsr-rpc","unchanged":true,"tag":...}`；
+  - 结果变了、宿主还留着 base → 回**值级补丁** `diffValue(base, next)`（对象按 key 递归、数组裁剪
+    公共前后缀），例如 291 个会话里只有一个的 `updatedAt`/`running` 变了：线上的结果是 **1.4 KB**
+    而不是 282 KB 全量；
+  - 首次 / 宿主重启 / 客户端没带 base → 原样回全量（附 `x-tsr-tag`）。
+- 大响应（≥1 KB）在客户端接受时走 **brotli** 压缩（此前 POST RPC 只能吃 DSH 自己的 gzip；br
+  比 gzip 再省约 15–20%）。
+- **远端侧**：内联脚本（`<script data-dsh-tailscale-remote-rpc>`，先于 delta 脚本）包装全局
+  `fetch`；delta 脚本再把同一份包装挂到 `__DSH_TRANSPORT__.fetch` 上（connection 插件用
+  `transport?.fetch`）。它只拦截白名单端点的 `client-request`：收到 `tsr-rpc` 帧后用本地 base +
+  补丁还原，**校验规范化哈希与 tag 一致**才交付，否则丢弃 base 自动重发一次全量。最终交给 DSH
+  `connection.rpc.call` 的仍是标准 `{type:'server-response', rpcId, result}`（`rpcId` 换成当次
+  请求的），DSH 一行代码都不知道。
+- **数据不能乱的保证**：每次请求宿主都重新执行；base 只存在本机内存 LRU（默认 24 MB，进程退出
+  即空），不跨重启；客户端本地缓存损坏/被清 → tag 校验失败 → 回退全量；`ok:false` 的错误结果、
+  非白名单端点、非 200/非 JSON 响应一律不缓存、不改写。
+
+实测（活宿主真实结果 + 真 HTTP 服务器 + 实际内联脚本）：`session/list` 冷 282 KB → 无变化再拉
+**74 B** → 改一个会话的 `updatedAt/running` 后 **1.4 KB 差分** → 再拉 74 B → 再改两处 2.6 KB
+差分，DSH 每次拿到的 `result` 都与后端当前结果**逐字节一致**；`models/catalog` 冷 8.6 KB →
+无变化 74 B → 改默认模型 244 B 差分 → 改一个模型的 badge 1.4 KB 差分。`account/getState`、
+`getProfile`、`getBalance`、`session/projections` 无变化时也都是 74 B。
 
 ### 固件：为什么拆开反而更快
 

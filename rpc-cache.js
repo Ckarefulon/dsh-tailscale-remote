@@ -29,7 +29,7 @@
 //     有人拿到别人的 tag 也只会拼出 hash 不符 → 自动回退全量，不会串数据。
 
 import { createHash } from 'node:crypto'
-import { canonicalJson, diffValue, applyValuePatch } from './delta.js'
+import { canonicalJson, diffValue } from './delta.js'
 import { acceptsBrotli, brotliText } from './delivery.js'
 
 /** brotli 的门槛：小于它就不值得自己压（交给 DSH 的 gzip 链即可）。 */
@@ -208,16 +208,22 @@ export function installRpcResponse(request, response, options = {}) {
   return true
 }
 
-/** 只读、可安全条件缓存的 RPC 端点（pathname 精确匹配）。 */
+/** 只读、可安全条件缓存的 RPC 端点（pathname 精确匹配）。
+ * 只收「同样的请求参数 + 同样的宿主状态 → 同样的结果」的查询型 RPC。
+ *   - `session/list` / `session/projections`：列表与会话投影（重连时 DSH 必拉，273 KB / 3 KB）。
+ *   - `models/catalog`：模型目录（打开模型选择器/设置页拉，8 KB）。
+ *   - `account/getState|getProfile|getBalance`：账号视图、资料、余额（账号面板刷新时拉，~250 B）。
+ *   - `credentials/describe`：凭据槽位状态（只返回是否已设置，不含秘密）。
+ * 刻意不收：`settings/describe`（含每次生成的 schema uid，结果不稳定，缓存只会白占内存）、
+ * `skills/list`（带宿主绝对路径，体积小）、`credentials/set|unset` 等写操作、任何流/事件端点。 */
 export const RPC_CACHE_ENDPOINTS = [
   '/api/session/list',
   '/api/session/projections',
   '/api/models/catalog',
-  '/api/credentials/describe',
   '/api/account/getState',
   '/api/account/getProfile',
   '/api/account/getBalance',
-  '/api/skills/list',
+  '/api/credentials/describe',
 ]
 
 /** 请求头：客户端带上它本地那份结果的 tag；响应头：本次结果的 tag。 */
