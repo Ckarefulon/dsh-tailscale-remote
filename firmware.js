@@ -221,6 +221,7 @@ let release
 let ready=false
 let opening=null
 let priming=null
+let chunkBatch=null
 const store=()=>opening!==null?opening:(opening=caches.open(C.store))
 const prime=()=>{
  if(ready)return true
@@ -366,8 +367,19 @@ const load=async(url)=>{
  if(chunk===undefined)return plainLoad(url)
  let code=await readChunk(chunk)
  if(typeof code!=='string'){
-  // chunk 不在 boot 图里：按需单独要这一个（缓存键仍是 id/file@rev）。
-  try{await request(new Set([chunk.id+'/'+chunk.fileName]))}catch(_e){}
+  // 同一时刻被点名的 chunk（比如 react 那五个块会一起到）合并成**一次** POST：
+  // 各自发就是一个 chunk 一个往返。攒到下一个微任务再发，仍不拖后腿。
+  const key=chunk.id+'/'+chunk.fileName
+  let batch=chunkBatch
+  if(batch===null){
+   batch=chunkBatch={wanted:new Set(),waiters:[]}
+   queueMicrotask(()=>{
+    const w=batch.wanted
+    request(w).then(()=>{for(const r of batch.waiters)r()},()=>{for(const r of batch.waiters)r()}).finally(()=>{chunkBatch=null})
+   })
+  }
+  batch.wanted.add(key)
+  await new Promise((resolve)=>{batch.waiters.push(resolve)})
   code=await readChunk(chunk)
  }
  if(typeof code!=='string')return plainLoad(url)

@@ -396,6 +396,40 @@ test('内联客户端：包内 chunk 也走固件——首次按需取一个，�
   assert.equal(cold.head.at(-1).inline, '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react.js*/')
 })
 
+test('内联客户端：同时点名的多个 chunk 合并成一次请求（不预取没被点名的块）', async () => {
+  const shared = new Map()
+  const boot = {
+    release: { version: '9.9.9' },
+    entries: [{ id: '@deepseek-ai/dsh-client-ui-react', rev: 'r-react' }, { id: 'b', rev: 'r-b' }],
+    batches: [{ phase: 'application', url: 'plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x', rev: 'batch-x', entries: ['@deepseek-ai/dsh-client-ui-react', 'b'] }],
+  }
+  const cold = makeSandbox(boot, shared)
+  await cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/??@deepseek-ai/dsh-client-ui-react/client.js,b/client.js&rev=batch-x')
+  assert.equal(cold.calls.fetch, 1)
+  // 三个 chunk 并发点名（真实浏览器里 react 的五个块就是几乎同时到的）。
+  const before = cold.calls.fetch
+  await Promise.all([
+    cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=r-react'),
+    cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/dsh-client-ui-react/client.react-jsx-runtime.js?rev=r-react'),
+    cold.sandbox.__DSH_TRANSPORT__.loadBundle('plugins/@deepseek-ai/dsh-client-ui-react/client.react-dom.js?rev=r-react'),
+  ])
+  assert.equal(cold.calls.fetch - before, 1, '三个并发 chunk 只能发一个 POST')
+  assert.deepEqual([...cold.calls.bodies.at(-1).ids].sort(), [
+    '@deepseek-ai/dsh-client-ui-react/client.react-dom.js',
+    '@deepseek-ai/dsh-client-ui-react/client.react-jsx-runtime.js',
+    '@deepseek-ai/dsh-client-ui-react/client.react.js',
+  ])
+  // 只取了被点名的那三个，没有预取同目录里其它块。
+  assert.equal(cold.calls.bodies.at(-1).ids.length, 3)
+  // 三个都执行了（顺序按到达顺序）。
+  const inlines = cold.head.filter((h) => h.inline !== undefined).map((h) => h.inline).slice(-3).sort()
+  assert.deepEqual(inlines, [
+    '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react-dom.js*/',
+    '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react-jsx-runtime.js*/',
+    '/*chunk:@deepseek-ai/dsh-client-ui-react/client.react.js*/',
+  ])
+})
+
 test('内联客户端：不是 combo / 请求失败 / 帧坏掉时退回普通 <script src>', async () => {
   const shared = new Map()
   const env = makeSandbox(BOOT3, shared)
