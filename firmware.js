@@ -141,7 +141,13 @@ export function frameFirmwareResponse(items, options = {}) {
   const stale = Array.isArray(options.stale) ? options.stale.filter((id) => typeof id === 'string') : []
   const header = JSON.stringify({
     version: FIRMWARE_VERSION,
-    items: items.map((item) => ({ id: item.id, rev: item.rev, len: item.body.length })),
+    items: items.map((item) => ({
+      id: item.id,
+      rev: item.rev,
+      len: item.body.length,
+      // chunk 与主包共用 `id`，必须带上文件名，客户端才能把它存到 chunk 的缓存键下。
+      ...(typeof item.fileName === 'string' ? { fileName: item.fileName } : {}),
+    })),
     ...(stale.length === 0 ? {} : { stale }),
   })
   return Buffer.concat([Buffer.from(`${header}\n`, 'utf8'), ...items.map((item) => item.body)])
@@ -171,7 +177,12 @@ export function parseFirmwareFrame(buffer) {
     }
     const end = at + item.len
     if (end > bytes.length) throw new Error('firmware: frame is truncated')
-    items.push({ id: item.id, rev: item.rev, body: bytes.subarray(at, end) })
+    items.push({
+      id: item.id,
+      rev: item.rev,
+      body: bytes.subarray(at, end),
+      ...(typeof item.fileName === 'string' ? { fileName: item.fileName } : {}),
+    })
     at = end
   }
   const stale = Array.isArray(head.stale) ? head.stale.filter((id) => typeof id === 'string') : []

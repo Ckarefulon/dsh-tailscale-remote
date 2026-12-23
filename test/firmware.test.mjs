@@ -111,6 +111,19 @@ test('帧是往返的：id/rev/字节一一还原，正文里出现什么字节�
   }
 })
 
+test('帧带上 fileName：chunk 与主包同 id，必须靠文件名区分，否则客户端会存错键再回退网络', () => {
+  const frame = frameFirmwareResponse([
+    { id: 'pkg', rev: 'r', body: Buffer.from('/*main*/') },
+    { id: 'pkg', fileName: 'client.react.js', rev: 'r', body: Buffer.from('/*chunk*/') },
+  ])
+  const back = parseFirmwareFrame(frame)
+  assert.equal(back.items.length, 2)
+  assert.equal(back.items[0].fileName, undefined, '主包不能带 fileName')
+  assert.equal(back.items[1].fileName, 'client.react.js')
+  assert.equal(back.items[1].id, 'pkg')
+  assert.deepEqual(Buffer.from(back.items[1].body).toString(), '/*chunk*/')
+})
+
 test('帧带上 stale：宿主认为过期的 id 让客户端丢掉本地副本', () => {
   const frame = frameFirmwareResponse([{ id: 'a', rev: 'r', body: Buffer.from('x') }], { stale: ['gone', 5, 'also-gone'] })
   const back = parseFirmwareFrame(frame)
