@@ -24,8 +24,8 @@
 
 import { createHash } from 'node:crypto'
 
-/** 协议版本；补丁格式/帧格式一变就 +1（远端存储库名带它，老库自然作废）。 */
-export const DELTA_VERSION = 1
+/** 协议版本；补丁格式/帧格式一变就 +1（远端存储库名带它，老库自然作废）。v2：投影键级差分（follow 快照的 projections、control 基线的每个会话块）。 */
+export const DELTA_VERSION = 2
 
 /** 宿主 → 远端的差量帧类型（value.type）。 */
 export const DELTA_FRAME_TYPE = 'tsr-delta'
@@ -74,6 +74,11 @@ export function canonicalJson(value) {
   return `{${parts.join(',')}}`
 }
 
+/** 任意 JSON 值的规范化哈希（sha256 前 16 个十六进制字符）。RPC 结果缓存/做差两端共用。 */
+export function hashCanonicalValue(value) {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex').slice(0, 16)
+}
+
 /** 一份快照文本的内容哈希（解析后规范化再 sha256，取前 16 个十六进制字符 = 64 bit）。 */
 export function hashSnapshotText(text) {
   if (typeof text !== 'string') return undefined
@@ -83,7 +88,7 @@ export function hashSnapshotText(text) {
   } catch {
     return undefined
   }
-  return createHash('sha256').update(canonicalJson(parsed)).digest('hex').slice(0, 16)
+  return hashCanonicalValue(parsed)
 }
 
 /**
@@ -95,10 +100,93 @@ export function deltaTargetOf(value) {
   if (value.type === 'snapshot' && value.header !== null && typeof value.header === 'object' && typeof value.header.id === 'string' && Array.isArray(value.records)) {
     return { key: `follow:${value.header.id}`, kind: 'follow' }
   }
-  if (value.type === 'baseline' && value.value !== null && typeof value.value === 'object' && value.value.projections !== null && typeof value.value.projections === 'object') {
-    return { key: 'control', kind: 'control' }
+  if (value.type === 'baseline' && value.value !== null && typeof value.value === 'object' && !Array.isArray(value.value)) {
+    if (value.value.projections !== null && typeof value.value.projections === 'object' && !Array.isArray(value.value.projections)) return { key: 'control', kind: 'control' }
+    // workspace/follow 的基线：`{ type:'baseline', value:{ items:[{workspaceId,title,path,sessionIds,...}], archivedSessionIds:[...], pinnedSessionIds:[...] } }`
+    if (Array.isArray(value.value.items) && Array.isArray(value.value.archivedSessionIds)) return { key: 'workspace', kind: 'workspace' }
   }
   return undefined
+}
+
+// —— 通用 JSON 值补丁（对象按 key 递归、数组按公共前后缀裁剪） ——————————————————————
+// 给 workspace/follow 基线、以及只读 RPC 结果做差用；与投影键级补丁同协议、同一哈希校验。
+
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+/**
+ * 算出把 `base` 变成 `next` 的补丁；完全相同返回 undefined。
+ * 补丁节点：
+ *   `{ t:'v', v }` 整值替换；
+ *   `{ t:'o', s?:{<key>:子补丁}, d?:[被删的键] }` 对象键级更新；
+ *   `{ t:'a', from, to, add }` 数组：保留 `base[0..from)` 与 `base[to..)`，中间换成 `add`。
+ */
+export function diffValue(base, next) {
+  if (base === next) return undefined
+  if (isRecord(base) && isRecord(next)) {
+    const set = {}
+    let any = false
+    for (const key of Object.keys(next)) {
+      if (!Object.prototype.hasOwnProperty.call(base, key)) {
+        set[key] = { t: 'v', v: next[key] }
+        any = true
+        continue
+      }
+      const child = diffValue(base[key], next[key])
+      if (child !== undefined) {
+        set[key] = child
+        any = true
+      }
+    }
+    const del = []
+    for (const key of Object.keys(base)) if (!Object.prototype.hasOwnProperty.call(next, key)) del.push(key)
+    if (!any && del.length === 0) return undefined
+    const node = { t: 'o' }
+    if (any) node.s = set
+    if (del.length > 0) node.d = del
+    return node
+  }
+  if (Array.isArray(base) && Array.isArray(next)) {
+    const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+    let from = 0
+    while (from < base.length && from < next.length && eq(base[from], next[from])) from += 1
+    let suffix = 0
+    while (suffix < base.length - from && suffix < next.length - from && eq(base[base.length - 1 - suffix], next[next.length - 1 - suffix])) suffix += 1
+    if (from === base.length && from === next.length) return undefined
+    return { t: 'a', from, to: base.length - suffix, add: next.slice(from, next.length - suffix) }
+  }
+  if (JSON.stringify(base) === JSON.stringify(next)) return undefined
+  return { t: 'v', v: next }
+}
+
+/** 还原通用值补丁；不修改入参。 */
+export function applyValuePatch(base, patch) {
+  if (patch === undefined) return base
+  if (!isRecord(patch) || typeof patch.t !== 'string') return base
+  if (patch.t === 'v') return patch.v
+  if (patch.t === 'o') {
+    const out = isRecord(base) ? { ...base } : {}
+    if (Array.isArray(patch.d)) for (const key of patch.d) delete out[key]
+    if (isRecord(patch.s)) {
+      for (const key of Object.keys(patch.s)) out[key] = applyValuePatch(out[key], patch.s[key])
+    }
+    return out
+  }
+  if (patch.t === 'a') {
+    const list = Array.isArray(base) ? base : []
+    return [...list.slice(0, patch.from), ...(Array.isArray(patch.add) ? patch.add : []), ...list.slice(patch.to)]
+  }
+  return base
+}
+
+/** workspace/follow 基线的补丁。返回 `{ patch }`（相同则为 `{ patch: null }`）。 */
+export function diffWorkspaceBaseline(base, next) {
+  const patch = diffValue(base, next)
+  return { patch: patch === undefined ? null : patch }
+}
+
+/** 还原 workspace/follow 基线。 */
+export function applyWorkspacePatch(base, patch) {
+  return patch === null || patch === undefined ? base : applyValuePatch(base, patch)
 }
 
 /** 记录数组做差：返回 `{ drop, from, to, add }`（见 applyRecordsPatch）。 */
@@ -133,7 +221,9 @@ export function applyRecordsPatch(baseRecords, patch) {
 }
 
 /**
- * follow 快照的补丁：逐顶层字段比较，records 走 seq 对齐的差量。
+ * follow 快照的补丁：逐顶层字段比较；`projections` 走键级差分（见 diffProjectionsPatch），
+ * 只带真正变化的投影键（例如 `tokenUsage`、`modelSelection`），没变的键（如 `imageLimits`）不重发；
+ * `records` 走 seq 对齐的差量。
  * @param base - 宿主缓存里的上一份 value（type:'snapshot'）。
  * @param next - 这次要发的 value。
  * @returns 可直接 JSON 序列化的补丁对象。
@@ -142,7 +232,7 @@ export function diffFollowSnapshot(base, next) {
   const patch = {}
   const differs = (a, b) => JSON.stringify(a) !== JSON.stringify(b)
   if (differs(base.header, next.header)) patch.header = next.header
-  if (differs(base.projections, next.projections)) patch.projections = next.projections
+  if (differs(base.projections, next.projections)) patch.projections = diffProjectionsPatch(base.projections, next.projections)
   if (base.cursor !== next.cursor) patch.cursor = next.cursor
   if (base.hasMore !== next.hasMore) patch.hasMore = next.hasMore
   if (next.assistantStream === undefined) {
@@ -158,7 +248,7 @@ export function diffFollowSnapshot(base, next) {
 export function applyFollowPatch(base, patch) {
   const out = { ...base }
   if (Object.prototype.hasOwnProperty.call(patch, 'header')) out.header = patch.header
-  if (Object.prototype.hasOwnProperty.call(patch, 'projections')) out.projections = patch.projections
+  if (Object.prototype.hasOwnProperty.call(patch, 'projections')) out.projections = applyProjectionsPatch(base.projections, patch.projections)
   if (Object.prototype.hasOwnProperty.call(patch, 'cursor')) out.cursor = patch.cursor
   if (Object.prototype.hasOwnProperty.call(patch, 'hasMore')) out.hasMore = patch.hasMore
   if (Object.prototype.hasOwnProperty.call(patch, 'assistantStream')) {
@@ -171,39 +261,113 @@ export function applyFollowPatch(base, patch) {
   return out
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
 /**
- * control baseline 的补丁：按 sessionId 逐块比较，只带变化的块与已消失的 id。
+ * 投影集合的补丁。投影集合形如 `{ asOfSeq, values: { <key>: <value> } }`（follow 快照里是
+ * `value.projections`，control 基线里是每个会话的块）。
+ * 形状不是这个样子的（将来 DSH 改了结构）就整块替换（`{ full }`），保证永远能还原。
+ * @returns `{ asOfSeq?, values?: { changed }, removed?: string[], full?: object }`
+ */
+export function diffProjectionsPatch(base, next) {
+  if (!isPlainObject(base) || !isPlainObject(next) || !isPlainObject(base.values) || !isPlainObject(next.values)) return { full: next }
+  for (const key of [...Object.keys(base), ...Object.keys(next)]) {
+    if (key !== 'asOfSeq' && key !== 'values') return { full: next }
+  }
+  const patch = {}
+  if (JSON.stringify(base.asOfSeq) !== JSON.stringify(next.asOfSeq)) patch.asOfSeq = next.asOfSeq
+  const values = {}
+  let changed = 0
+  for (const key of Object.keys(next.values)) {
+    if (!Object.prototype.hasOwnProperty.call(base.values, key) || JSON.stringify(base.values[key]) !== JSON.stringify(next.values[key])) {
+      values[key] = next.values[key]
+      changed += 1
+    }
+  }
+  const removed = []
+  for (const key of Object.keys(base.values)) {
+    if (!Object.prototype.hasOwnProperty.call(next.values, key)) removed.push(key)
+  }
+  if (changed > 0) patch.values = values
+  if (removed.length > 0) patch.removed = removed
+  return patch
+}
+
+/** 还原投影集合（值的键顺序：原有键保持原位，新键追加在后；语义与宿主一致）。 */
+export function applyProjectionsPatch(base, patch) {
+  if (patch === null || typeof patch !== 'object') return base
+  if (Object.prototype.hasOwnProperty.call(patch, 'full')) return patch.full
+  const out = isPlainObject(base) ? { ...base } : {}
+  if (Object.prototype.hasOwnProperty.call(patch, 'asOfSeq')) out.asOfSeq = patch.asOfSeq
+  if (Object.prototype.hasOwnProperty.call(patch, 'values') || Array.isArray(patch.removed)) {
+    const values = isPlainObject(base?.values) ? { ...base.values } : {}
+    if (isPlainObject(patch.values)) for (const key of Object.keys(patch.values)) values[key] = patch.values[key]
+    if (Array.isArray(patch.removed)) for (const key of patch.removed) delete values[key]
+    out.values = values
+  }
+  return out
+}
+
+/**
+ * control baseline 的补丁：按 sessionId 逐个会话块做**投影键级**差量（只带变化的键，例如
+ * 只变了 `tokenUsage`/`sessionStats` 时不会连整个会话块一起重发），外加已消失的会话 id。
+ * baseline 形状不对时整份替换（`{ full }`）。
  * @param base - 上一份 value（type:'baseline'）。
  * @param next - 这次的 value。
  */
 export function diffControlBaseline(base, next) {
-  const baseProjections = (base.value && base.value.projections) || {}
-  const nextProjections = (next.value && next.value.projections) || {}
-  const projections = {}
+  if (!isPlainObject(base) || !isPlainObject(next) || !isPlainObject(base.value) || !isPlainObject(next.value) || !isPlainObject(base.value.projections) || !isPlainObject(next.value.projections)) {
+    return { full: next }
+  }
+  const baseProjections = base.value.projections
+  const nextProjections = next.value.projections
+  const blocks = {}
   for (const id of Object.keys(nextProjections)) {
-    if (!Object.prototype.hasOwnProperty.call(baseProjections, id) || JSON.stringify(baseProjections[id]) !== JSON.stringify(nextProjections[id])) {
-      projections[id] = nextProjections[id]
+    if (!Object.prototype.hasOwnProperty.call(baseProjections, id)) {
+      blocks[id] = { full: nextProjections[id] }
+    } else if (JSON.stringify(baseProjections[id]) !== JSON.stringify(nextProjections[id])) {
+      blocks[id] = diffProjectionsPatch(baseProjections[id], nextProjections[id])
     }
   }
   const removed = []
   for (const id of Object.keys(baseProjections)) {
     if (!Object.prototype.hasOwnProperty.call(nextProjections, id)) removed.push(id)
   }
-  return { projections, removed }
+  const meta = {}
+  for (const key of Object.keys(next.value)) {
+    if (key === 'projections') continue
+    if (!Object.prototype.hasOwnProperty.call(base.value, key) || JSON.stringify(base.value[key]) !== JSON.stringify(next.value[key])) meta[key] = next.value[key]
+  }
+  const metaRemoved = []
+  for (const key of Object.keys(base.value)) {
+    if (key !== 'projections' && !Object.prototype.hasOwnProperty.call(next.value, key)) metaRemoved.push(key)
+  }
+  const patch = { blocks, removed }
+  if (Object.keys(meta).length > 0) patch.meta = meta
+  if (metaRemoved.length > 0) patch.metaRemoved = metaRemoved
+  return patch
 }
 
-/** 还原 control baseline（保持字段顺序，使还原结果的 JSON 文本与宿主一致）。 */
+/** 还原 control baseline（保持字段顺序：会话块与投影键原位更新，新键追加）。 */
 export function applyControlPatch(base, patch) {
-  const baseValue = base.value && typeof base.value === 'object' ? base.value : {}
-  const baseProjections = baseValue.projections && typeof baseValue.projections === 'object' ? baseValue.projections : {}
+  if (patch !== null && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, 'full')) return patch.full
+  const baseValue = isPlainObject(base?.value) ? base.value : {}
+  const baseProjections = isPlainObject(baseValue.projections) ? baseValue.projections : {}
   const projections = { ...baseProjections }
-  if (patch.projections !== null && typeof patch.projections === 'object') {
-    for (const id of Object.keys(patch.projections)) projections[id] = patch.projections[id]
+  if (isPlainObject(patch)) {
+    if (Array.isArray(patch.removed)) for (const id of patch.removed) delete projections[id]
+    if (isPlainObject(patch.blocks)) {
+      for (const id of Object.keys(patch.blocks)) {
+        const blockPatch = patch.blocks[id]
+        if (isPlainObject(blockPatch) && Object.prototype.hasOwnProperty.call(blockPatch, 'full')) projections[id] = blockPatch.full
+        else projections[id] = applyProjectionsPatch(projections[id], blockPatch)
+      }
+    }
   }
-  if (Array.isArray(patch.removed)) {
-    for (const id of patch.removed) delete projections[id]
-  }
-  return { ...base, value: { ...baseValue, projections } }
+  const value = { ...baseValue, projections }
+  if (isPlainObject(patch?.meta)) for (const key of Object.keys(patch.meta)) value[key] = patch.meta[key]
+  if (Array.isArray(patch?.metaRemoved)) for (const key of patch.metaRemoved) delete value[key]
+  return { ...base, value }
 }
 
 /**
@@ -272,11 +436,17 @@ export function createDeltaRelay(options = {}) {
       if (usable) {
         try {
           const base = JSON.parse(cached.json)
-          const patch = target.kind === 'follow' ? diffFollowSnapshot(base, parsed.value) : diffControlBaseline(base, parsed.value)
-          const deltaValue = { type: DELTA_FRAME_TYPE, v: DELTA_VERSION, kind: target.kind, key: target.key, base: cached.hash, to: hash, patch }
-          const deltaText = JSON.stringify({ type: 'item', streamId: parsed.streamId, value: deltaValue })
-          if (deltaText.length < text.length) {
-            result = { text: deltaText, delta: true, key: target.key, kind: target.kind, hash, fullText: text }
+          let patch
+          if (target.kind === 'follow') patch = diffFollowSnapshot(base, parsed.value)
+          else if (target.kind === 'control') patch = diffControlBaseline(base, parsed.value)
+          else if (target.kind === 'workspace') patch = diffWorkspaceBaseline(base, parsed.value).patch
+          else patch = undefined
+          if (patch !== undefined && patch !== null) {
+            const deltaValue = { type: DELTA_FRAME_TYPE, v: DELTA_VERSION, kind: target.kind, key: target.key, base: cached.hash, to: hash, patch }
+            const deltaText = JSON.stringify({ type: 'item', streamId: parsed.streamId, value: deltaValue })
+            if (deltaText.length < text.length) {
+              result = { text: deltaText, delta: true, key: target.key, kind: target.kind, hash, fullText: text }
+            }
           }
         } catch {
           /* 做差失败就发全量 */
@@ -332,7 +502,7 @@ export function parseAnnouncement(req) {
     const value = new URL(raw, 'http://dsh.invalid').searchParams.get(DELTA_PARAM)
     if (typeof value !== 'string' || value === '') return bases
     const parsed = JSON.parse(value)
-    if (parsed === null || typeof parsed !== 'object' || parsed.v !== 1 || parsed.bases === null || typeof parsed.bases !== 'object') return bases
+    if (parsed === null || typeof parsed !== 'object' || parsed.v !== DELTA_VERSION || parsed.bases === null || typeof parsed.bases !== 'object') return bases
     let count = 0
     for (const [key, hash] of Object.entries(parsed.bases)) {
       if (count >= MAX_ANNOUNCED_BASES) break
@@ -543,19 +713,19 @@ function deltaClientMain(C) {
         const raw = ls.getItem(C.indexKey)
         if (raw !== null && raw !== undefined) {
           const parsed = JSON.parse(raw)
-          if (parsed !== null && typeof parsed === 'object' && parsed.v === 1 && parsed.bases !== null && typeof parsed.bases === 'object') {
+          if (parsed !== null && typeof parsed === 'object' && parsed.v === C.version && parsed.bases !== null && typeof parsed.bases === 'object') {
             // 规范化：只留 `{ h, t }`，坏条目丢掉（任何形状问题都不能让后续逻辑抛）。
             const bases = {}
             for (const k of Object.keys(parsed.bases)) {
               const v = parsed.bases[k]
               if (v !== null && typeof v === 'object' && typeof v.h === 'string' && /^[0-9a-f]{16}$/.test(v.h)) bases[k] = { h: v.h, t: typeof v.t === 'number' && Number.isFinite(v.t) ? v.t : 0 }
             }
-            return { v: 1, bases }
+            return { v: C.version, bases }
           }
         }
       }
     } catch (_e) {}
-    return { v: 1, bases: {} }
+    return { v: C.version, bases: {} }
   }
   let index = readIndex()
   const saveIndex = () => {
@@ -613,11 +783,25 @@ function deltaClientMain(C) {
       return undefined
     }
   }
+  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  const applyProjections = (base, patch) => {
+    if (!isObject(patch)) return base
+    if (Object.prototype.hasOwnProperty.call(patch, 'full')) return patch.full
+    const out = Object.assign({}, isObject(base) ? base : {})
+    if (Object.prototype.hasOwnProperty.call(patch, 'asOfSeq')) out.asOfSeq = patch.asOfSeq
+    if (Object.prototype.hasOwnProperty.call(patch, 'values') || Array.isArray(patch.removed)) {
+      const values = Object.assign({}, isObject(base) && isObject(base.values) ? base.values : {})
+      if (isObject(patch.values)) for (const key of Object.keys(patch.values)) values[key] = patch.values[key]
+      if (Array.isArray(patch.removed)) for (const key of patch.removed) delete values[key]
+      out.values = values
+    }
+    return out
+  }
   const applyFollow = (base, patch) => {
     const out = Object.assign({}, base)
     const has = (k) => Object.prototype.hasOwnProperty.call(patch, k)
     if (has('header')) out.header = patch.header
-    if (has('projections')) out.projections = patch.projections
+    if (has('projections')) out.projections = applyProjections(base.projections, patch.projections)
     if (has('cursor')) out.cursor = patch.cursor
     if (has('hasMore')) out.hasMore = patch.hasMore
     if (has('assistantStream')) {
@@ -632,22 +816,52 @@ function deltaClientMain(C) {
     return out
   }
   const applyControl = (base, patch) => {
-    const bv = base.value !== null && typeof base.value === 'object' ? base.value : {}
-    const bp = bv.projections !== null && typeof bv.projections === 'object' ? bv.projections : {}
+    if (isObject(patch) && Object.prototype.hasOwnProperty.call(patch, 'full')) return patch.full
+    const bv = isObject(base) && isObject(base.value) ? base.value : {}
+    const bp = isObject(bv.projections) ? bv.projections : {}
     const np = Object.assign({}, bp)
-    if (patch.projections !== null && typeof patch.projections === 'object') {
-      for (const id of Object.keys(patch.projections)) np[id] = patch.projections[id]
+    if (isObject(patch)) {
+      if (Array.isArray(patch.removed)) for (const id of patch.removed) delete np[id]
+      if (isObject(patch.blocks)) {
+        for (const id of Object.keys(patch.blocks)) {
+          const blockPatch = patch.blocks[id]
+          if (isObject(blockPatch) && Object.prototype.hasOwnProperty.call(blockPatch, 'full')) np[id] = blockPatch.full
+          else np[id] = applyProjections(np[id], blockPatch)
+        }
+      }
     }
-    if (Array.isArray(patch.removed)) for (const id of patch.removed) delete np[id]
+    const value = Object.assign({}, bv, { projections: np })
+    if (isObject(patch) && isObject(patch.meta)) for (const key of Object.keys(patch.meta)) value[key] = patch.meta[key]
+    if (isObject(patch) && Array.isArray(patch.metaRemoved)) for (const key of patch.metaRemoved) delete value[key]
     const out = Object.assign({}, base)
-    out.value = Object.assign({}, bv, { projections: np })
+    out.value = value
     return out
   }
   const targetOf = (value) => {
     if (value === null || typeof value !== 'object') return undefined
     if (value.type === 'snapshot' && value.header !== null && typeof value.header === 'object' && typeof value.header.id === 'string' && Array.isArray(value.records)) return { key: 'follow:' + value.header.id, kind: 'follow' }
-    if (value.type === 'baseline' && value.value !== null && typeof value.value === 'object' && value.value.projections !== null && typeof value.value.projections === 'object') return { key: 'control', kind: 'control' }
+    if (value.type === 'baseline' && value.value !== null && typeof value.value === 'object' && !Array.isArray(value.value)) {
+      if (value.value.projections !== null && typeof value.value.projections === 'object' && !Array.isArray(value.value.projections)) return { key: 'control', kind: 'control' }
+      if (Array.isArray(value.value.items) && Array.isArray(value.value.archivedSessionIds)) return { key: 'workspace', kind: 'workspace' }
+    }
     return undefined
+  }
+  // 通用值补丁还原（与宿主 delta.js 的 applyValuePatch 同口径）；不修改入参。
+  const applyValue = (base, patch) => {
+    if (patch === undefined) return base
+    if (patch === null || typeof patch !== 'object' || typeof patch.t !== 'string') return base
+    if (patch.t === 'v') return patch.v
+    if (patch.t === 'o') {
+      const out = Object.assign({}, base !== null && typeof base === 'object' && !Array.isArray(base) ? base : {})
+      if (Array.isArray(patch.d)) for (const key of patch.d) delete out[key]
+      if (patch.s !== null && typeof patch.s === 'object') for (const key of Object.keys(patch.s)) out[key] = applyValue(out[key], patch.s[key])
+      return out
+    }
+    if (patch.t === 'a') {
+      const list = Array.isArray(base) ? base : []
+      return list.slice(0, patch.from).concat(Array.isArray(patch.add) ? patch.add : [], list.slice(patch.to))
+    }
+    return base
   }
   const rememberFull = async (parsed) => {
     const target = targetOf(parsed.value)
@@ -661,7 +875,7 @@ function deltaClientMain(C) {
   }
   const reconstruct = async (parsed) => {
     const d = parsed.value
-    if (typeof d.key !== 'string' || typeof d.base !== 'string' || typeof d.to !== 'string' || d.v !== 1) return undefined
+    if (typeof d.key !== 'string' || typeof d.base !== 'string' || typeof d.to !== 'string' || d.v !== C.version) return undefined
     const baseText = await readBase(d.key, d.base)
     if (baseText === undefined) return undefined
     let base
@@ -673,6 +887,7 @@ function deltaClientMain(C) {
     let out
     if (d.kind === 'follow') out = applyFollow(base, d.patch)
     else if (d.kind === 'control') out = applyControl(base, d.patch)
+    else if (d.kind === 'workspace') out = d.patch === null ? base : applyValue(base, d.patch)
     else return undefined
     const outText = JSON.stringify(out)
     if ((await hashText(outText)) !== d.to) return undefined
@@ -689,7 +904,7 @@ function deltaClientMain(C) {
     protectedKeys = new Set(entries.map(([k]) => k))
     const bases = {}
     for (const [k, v] of entries) bases[k] = v.h
-    const target = url + (url.indexOf('?') >= 0 ? '&' : '?') + C.param + '=' + encodeURIComponent(JSON.stringify({ v: 1, bases }))
+    const target = url + (url.indexOf('?') >= 0 ? '&' : '?') + C.param + '=' + encodeURIComponent(JSON.stringify({ v: C.version, bases }))
     const raw = new g.WebSocket(target)
     const messageListeners = new Map()
     const awaiting = new Map() // streamId -> buffered texts awaiting full resend

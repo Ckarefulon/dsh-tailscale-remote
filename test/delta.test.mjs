@@ -25,6 +25,14 @@ import {
   deltaTargetOf,
   diffControlBaseline,
   diffFollowSnapshot,
+  diffProjectionsPatch,
+  diffValue,
+  diffWorkspaceBaseline,
+  applyProjectionsPatch,
+  applyValuePatch,
+  applyWorkspacePatch,
+  canonicalJson,
+  hashCanonicalValue,
   diffRecords,
   hashSnapshotText,
   injectDeltaClient,
@@ -141,18 +149,46 @@ test('delta：control baseline 的补丁与还原逐字节一致（新增/更新
     'session-c': { asOfSeq: 30, values: { title: 'C' } },
   })
   const next = makeBaseline({
-    'session-a': { asOfSeq: 11, values: { title: 'A2', tokenUsage: { in: 2 } } },
+    'session-a': { asOfSeq: 11, values: { title: 'A', tokenUsage: { in: 2 } } }, // title 没变，只有 tokenUsage 与 asOfSeq 变
     'session-b': { asOfSeq: 20, values: { title: 'B' } }, // 不变
     'session-d': { asOfSeq: 1, values: { title: 'D' } }, // 新增（c 被删）
   })
   const patch = diffControlBaseline(base, next)
-  assert.deepEqual(Object.keys(patch.projections), ['session-a', 'session-d'], '只带变化的块')
+  assert.deepEqual(Object.keys(patch.blocks), ['session-a', 'session-d'], '只带变化的会话块')
+  // session-a 只是 tokenUsage / asOfSeq 变了：补丁里只带变了的投影键，不重发整块。
+  assert.deepEqual(Object.keys(patch.blocks['session-a'].values), ['tokenUsage'], '只带变化的投影键（title 没变就不带）')
+  assert.equal(patch.blocks['session-a'].asOfSeq, 11)
+  // session-d 是新会话：整块首次下发（full）；session-a 走了键级补丁。
+  assert.deepEqual(patch.blocks['session-d'], { full: { asOfSeq: 1, values: { title: 'D' } } })
   assert.deepEqual(patch.removed, ['session-c'])
   assert.equal(JSON.stringify(applyControlPatch(base, patch)), JSON.stringify(next))
   // 没有任何变化 → 空补丁
   const same = diffControlBaseline(base, base)
-  assert.deepEqual(same, { projections: {}, removed: [] })
+  assert.deepEqual(same, { blocks: {}, removed: [] })
   assert.equal(JSON.stringify(applyControlPatch(base, same)), JSON.stringify(base))
+})
+
+test('delta：投影键级差量——只变一个键时其余键不重发；形状异常时整块回退（full）', () => {
+  const base = { asOfSeq: 10, values: { title: 't', tokenUsage: { in: 1, out: 2 }, modelSelection: { next: 'a' }, imageLimits: { max: 5 } } }
+  const next = { asOfSeq: 11, values: { title: 't', tokenUsage: { in: 1, out: 3 }, modelSelection: { next: 'a' }, imageLimits: { max: 5 } } }
+  const patch = diffProjectionsPatch(base, next)
+  assert.equal(patch.asOfSeq, 11)
+  assert.deepEqual(Object.keys(patch.values), ['tokenUsage'], '只有 tokenUsage 变了')
+  assert.equal(patch.removed, undefined)
+  const restored = applyProjectionsPatch(base, JSON.parse(JSON.stringify(patch)))
+  assert.equal(JSON.stringify(restored), JSON.stringify(next))
+  // 新增 / 删除投影键
+  const withExtra = { asOfSeq: 11, values: { ...next.values, goal: { text: 'g' } } }
+  delete withExtra.values.imageLimits
+  const p2 = diffProjectionsPatch(next, withExtra)
+  assert.deepEqual(Object.keys(p2.values), ['goal'])
+  assert.deepEqual(p2.removed, ['imageLimits'])
+  assert.equal(JSON.stringify(applyProjectionsPatch(next, JSON.parse(JSON.stringify(p2)))), JSON.stringify(withExtra))
+  // 形状不是 { asOfSeq, values } 时整块替换，绝不丢字段
+  const weird = { asOfSeq: 1, values: { a: 1 }, extra: true }
+  const fallback = diffProjectionsPatch(weird, { asOfSeq: 2, values: { a: 2 } })
+  assert.ok(Object.prototype.hasOwnProperty.call(fallback, 'full'))
+  assert.equal(JSON.stringify(applyProjectionsPatch(weird, fallback)), JSON.stringify({ asOfSeq: 2, values: { a: 2 } }))
 })
 
 test('delta：哈希是规范化的（对象键顺序无关）；内容一变哈希就变', () => {
@@ -175,7 +211,7 @@ test('delta：deltaTargetOf 只认快照与基线，流式增量帧不做差', (
 })
 
 test('delta：parseAnnouncement 只信合法声明，坏输入一律当作什么都没声明', () => {
-  const good = { v: 1, bases: { 'follow:s1': '0123456789abcdef', control: 'fedcba9876543210' } }
+  const good = { v: DELTA_VERSION, bases: { 'follow:s1': '0123456789abcdef', control: 'fedcba9876543210' } }
   const req = { url: '/api/remote.mux?' + DELTA_PARAM + '=' + encodeURIComponent(JSON.stringify(good)) }
   const bases = parseAnnouncement(req)
   assert.equal(bases.get('follow:s1'), '0123456789abcdef')
@@ -184,9 +220,9 @@ test('delta：parseAnnouncement 只信合法声明，坏输入一律当作什么
   for (const bad of [
     { url: '/api/remote.mux' },
     { url: '/api/remote.mux?tsr_delta=%E4%B8%8D%E6%98%AFJSON' },
-    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: 2, bases: good.bases })) },
-    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: 1, bases: { 'follow:s1': 'short' } })) },
-    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: 1, bases: { 'follow:s1': 'zzzzzzzzzzzzzzzz' } })) },
+    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: DELTA_VERSION + 1, bases: good.bases })) },
+    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: DELTA_VERSION, bases: { 'follow:s1': 'short' } })) },
+    { url: '/api/remote.mux?tsr_delta=' + encodeURIComponent(JSON.stringify({ v: DELTA_VERSION, bases: { 'follow:s1': 'zzzzzzzzzzzzzzzz' } })) },
     { url: '/api/remote.mux?tsr_delta=' + 'x'.repeat(20000) },
     {},
     undefined,
@@ -258,10 +294,14 @@ test('宿主中继：control baseline 也做差；只带变化的会话块', () 
   assert.equal(second.delta, true)
   const wire = JSON.parse(second.text)
   assert.equal(wire.value.kind, 'control')
-  assert.deepEqual(Object.keys(wire.value.patch.projections), ['a'])
+  // 只带变化的那一块里的变化键（title）；不变的 b 块和 a 块的 asOfSeq 以外的旧键都不重发。
+  assert.deepEqual(Object.keys(wire.value.patch.blocks), ['a'])
+  assert.deepEqual(Object.keys(wire.value.patch.blocks.a.values), ['title'])
   assert.equal(JSON.stringify(applyControlPatch(base, wire.value.patch)), JSON.stringify(next))
-  // 只带变化的那一块：肯定比原始全量小（省的是一整行的体积）。
-  assert.ok(second.text.length < itemFrame(next).length, `差分应小于全量：${second.text.length} vs ${itemFrame(next).length}`)
+  // 补丁的字符数可能因为 JSON 结构略多于全量的小样本；关键是重发的内容：只有变化的那 400 字节 title，
+  // 没变的 b 块（500+ 字节）与 a 的旧内容都不在补丁里。
+  assert.ok(!second.text.includes('B'.repeat(80)), '没变的会话块内容不能出现在补丁里')
+  assert.ok(!second.text.includes('A'.repeat(80)), '被替换掉的旧 title 不能出现在补丁里')
   const unchanged = makeBaseline({
     a: { asOfSeq: 1, values: { title: 'A'.repeat(500) } },
     b: { asOfSeq: 2, values: { title: 'B'.repeat(500) } },
@@ -275,6 +315,7 @@ test('宿主中继：control baseline 也做差；只带变化的会话块', () 
   })
   const tinyDiff = relay.rewrite(itemFrame(tiny), conn)
   assert.equal(tinyDiff.delta, true)
+  assert.ok(!tinyDiff.text.includes('B'.repeat(80)) && !tinyDiff.text.includes('C'.repeat(80)), '只变一块时另外两块的内容都不重发')
   assert.ok(tinyDiff.text.length < itemFrame(tiny).length * 0.5, `只变一块时差分应远小于全量：${tinyDiff.text.length} vs ${itemFrame(tiny).length}`)
 })
 
@@ -496,7 +537,7 @@ test('内联客户端：装上 createWebSocket 包装并留标记；没有 Cache
   const rawUrl = sockets[0].url
   assert.ok(rawUrl.includes('?tsr_delta=') || rawUrl.includes('&tsr_delta='), '连接 URL 要带上本地 base 声明')
   const announced = JSON.parse(decodeURIComponent(rawUrl.split('tsr_delta=')[1]))
-  assert.deepEqual(announced, { v: 1, bases: {} }, '全新设备没有 base')
+  assert.deepEqual(announced, { v: DELTA_VERSION, bases: {} }, '全新设备没有 base')
 
   // 没有 caches → 不装，退回 DSH 自己的 WebSocket。
   const bare = { __DSH_TRANSPORT__: {}, WebSocket: class {}, caches: undefined, crypto: webcrypto, Response: globalThis.Response, TextEncoder: TextEncoder }
