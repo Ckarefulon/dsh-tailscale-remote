@@ -1108,11 +1108,14 @@ function createLiteController(scope, config, runtime) {
       if (typeof raw !== 'string' || seen.has(raw)) continue
       seen.add(raw)
       // 两种请求形态：`<id>`（模块主包）与 `<id>/<fileName>`（包内 chunk）。
-      // 用 lastIndexOf：scoped 包名（`@scope/name`）本身含 `/`，而 fileName 永不含 `/`。
+      // **不能**用 `indexOf('/')` 或 `lastIndexOf('/')` 裸切：scoped 包名（`@scope/name`）
+      // 本身含 `/`，会把官方包误判成 chunk（`id=@scope` 查不到 rev → 整批被标 stale）。
+      // 判据只能是最后一段是否长得像 chunk 文件名（`client.<name>.js`）。
       const slash = raw.lastIndexOf('/')
-      if (slash > 0) {
+      const tail = slash > 0 ? raw.slice(slash + 1) : ''
+      if (slash > 0 && CHUNK_FILE.test(tail)) {
         const id = raw.slice(0, slash)
-        const fileName = raw.slice(slash + 1)
+        const fileName = tail
         const rev = revOf.get(id)
         if (rev === undefined) {
           stale.push(raw)

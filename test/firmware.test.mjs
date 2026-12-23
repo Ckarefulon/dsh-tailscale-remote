@@ -220,8 +220,10 @@ function makeSandbox(boot, shared) {
     calls.bodies.push(body)
     // 请求项可能是 `<id>`（主包）或 `<id>/<fileName>`（chunk）；帧里分别回带 fileName 与否。
     const items = body.ids.map((raw) => {
+      // 与服务端同口径：只有最后一段长得像 chunk 文件名才算 chunk（scoped 包名本身含 `/`）。
       const slash = raw.lastIndexOf('/')
-      if (slash > 0) {
+      const tail = slash > 0 ? raw.slice(slash + 1) : ''
+      if (slash > 0 && /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/.test(tail)) {
         const id = raw.slice(0, slash)
         const fileName = raw.slice(slash + 1)
         // chunk 的 rev 与所属主包一致（真实宿主就是这么回的）。
